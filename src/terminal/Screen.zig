@@ -2750,7 +2750,12 @@ pub fn setAttributes(
 ) PageList.IncreaseCapacityError!void {
     const old_style = self.cursor.style;
     var p = parser;
-    while (p.next()) |attr| self.cursor.style = self.cursor.style.withAttribute(attr);
+    // Inlined so each attribute's decode folds into this loop instead of
+    // a call per attribute: SGR is the most frequent sequence in colored
+    // output, and the call was most of its cost.
+    while (@call(.always_inline, sgr.Parser.next, .{&p})) |attr| {
+        self.cursor.style = self.cursor.style.withAttribute(attr);
+    }
     try self.commitStyle(old_style);
 }
 
