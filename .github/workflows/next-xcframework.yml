@@ -136,6 +136,7 @@ jobs:
             -Dtest-filter="when the clear waits for the shell" \
             -Dtest-filter="when the clear does not wait" \
             -Dtest-filter="settles a waiting prompt clear" \
+            -Dtest-filter="PROMPT_REDRAW round trip" \
             -Dtest-filter="set shell redraws prompt" \
             -Dtest-filter="PageList resize reflow" \
             -Dtest-filter="Screen: resize" \

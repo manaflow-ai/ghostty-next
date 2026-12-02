@@ -1537,7 +1537,7 @@ fn cursorScrollRegionUpSlow(self: *Screen, limit: usize) !void {
 }
 
 /// Move the cursor down if we're not at the bottom of the screen. Otherwise
-/// scroll. Currently only used for testing.
+/// scroll.
 inline fn cursorDownOrScroll(self: *Screen) !void {
     if (self.cursor.y + 1 < self.pages.rows) {
         self.cursorDown(1);
@@ -2598,10 +2598,12 @@ pub inline fn resize(
 /// Returns the first row of the prompt that the shell will redraw after
 /// a resize, or null if the cursor isn't at a prompt. With `.last`, this
 /// is the first row of the line the cursor is in: bash redraws the last
-/// line of its prompt with the input, every row it wraps onto included
-/// (readline moves up to that line's first row, clears and repaints it;
-/// `_rl_redisplay_after_sigwinch` in readline's display.c), but not the
-/// prompt lines before it. With `.true`, this is the first row of the
+/// line of its prompt with the input, every row it soft-wraps onto
+/// included (readline moves up to that line's first row, clears and
+/// repaints it; `_rl_redisplay_after_sigwinch` in readline's display.c),
+/// but not the prompt lines before it. Input lines that a newline in the
+/// input itself started (a multi-line history entry) are not followed, as
+/// before. With `.true`, this is the first row of the
 /// whole prompt, so for this two-line prompt it returns the row of
 /// "~/src", not the cursor's row:
 ///
@@ -2698,22 +2700,16 @@ fn clearPromptAtCursor(
     if (after > before) {
         self.cursorUp(@intCast(@min(after - before, self.cursor.y)));
     } else if (after < before) {
-        self.cursorDownScrolling(before - after);
+        for (0..before - after) |_| {
+            self.cursorDownOrScroll() catch |err| {
+                log.warn("prompt clear could not scroll for the shell's rows err={}", .{err});
+                break;
+            };
+        }
     }
-}
-
-/// Move the cursor down `n` rows. Rows past the bottom scroll the screen
-/// up as linefeeds would, into scrollback when there is one.
-fn cursorDownScrolling(self: *Screen, n: usize) void {
-    const room: usize = self.pages.rows - 1 - self.cursor.y;
-    const down = @min(n, room);
-    if (down > 0) self.cursorDown(@intCast(down));
-    for (0..n - down) |_| {
-        self.cursorDownScroll() catch |err| {
-            log.warn("prompt clear could not scroll for the shell's rows err={}", .{err});
-            return;
-        };
-    }
+    // The move leaves the cursor off the margin a joined row may have
+    // ended at, so a pending wrap no longer applies.
+    if (after != before) self.cursor.pending_wrap = false;
 }
 
 /// The prompt clear of a resize, run later (Terminal.settlePromptRedraw):

@@ -21,7 +21,7 @@
 //! | 2 | 2 | rows the shell drew the prompt at |
 //! | 4 | 1 | OSC 133 redraw value (0 true, 1 false, 2 last) |
 //! | 5 | 1 | 1 if a prompt row count follows, else 0 |
-//! | 6 | 4 | prompt rows at and below the cursor at the old width |
+//! | 6 | 4 | rows from the first row the shell redraws down to the cursor, at the grid the shell drew at |
 
 const std = @import("std");
 const record = @import("record.zig");
@@ -106,6 +106,7 @@ test "PROMPT_REDRAW round trip" {
     const cases = [_]Terminal.PromptRedrawPending{
         .{ .cols = 10, .rows = 4, .redraw = .true, .rows_before = 2 },
         .{ .cols = 80, .rows = 24, .redraw = .last, .rows_before = null },
+        .{ .cols = 80, .rows = 24, .redraw = .last, .rows_before = 1 },
     };
     for (cases) |pending| {
         var snapshot: std.Io.Writer.Allocating = .init(testing.allocator);
