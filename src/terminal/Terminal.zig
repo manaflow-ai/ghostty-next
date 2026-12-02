@@ -5367,7 +5367,7 @@ pub fn resize(
         .cols = self.cols,
         .rows = self.rows,
         .redraw = prompt_redraw,
-        .rows_before = if (prompt_redraw == .true) primary.cursorPromptRows() else null,
+        .rows_before = primary.cursorPromptRedrawRows(prompt_redraw),
     } else null;
 
     try primary.resize(.{
@@ -5491,8 +5491,9 @@ pub fn resize(
     };
 }
 
-/// The grid the shell last drew its prompt at, and that prompt's rows down
-/// to the cursor at that grid, kept from the first resize the shell has not
+/// The grid the shell last drew its prompt at, and the rows from the first
+/// row the shell redraws (the prompt's, or with `.last` its line's) down to
+/// the cursor at that grid, kept from the first resize the shell has not
 /// answered yet.
 pub const PromptRedrawPending = struct {
     cols: size.CellCountInt,

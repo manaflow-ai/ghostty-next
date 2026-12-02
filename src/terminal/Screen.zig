@@ -2464,7 +2464,7 @@ pub inline fn resize(
             .start = p,
             .extent = switch (opts.prompt_redraw) {
                 .false => unreachable,
-                .last => .row,
+                .last => .line,
                 .true => .to_bottom,
             },
         } else null,
@@ -2597,9 +2597,13 @@ pub inline fn resize(
 
 /// Returns the first row of the prompt that the shell will redraw after
 /// a resize, or null if the cursor isn't at a prompt. With `.last`, this
-/// is the cursor's row, since the shell only redraws that line. With
-/// `.true`, this is the first row of the whole prompt, so for this
-/// two-line prompt it returns the row of "~/src", not the cursor's row:
+/// is the first row of the line the cursor is in: bash redraws the last
+/// line of its prompt with the input, every row it wraps onto included
+/// (readline moves up to that line's first row, clears and repaints it;
+/// `_rl_redisplay_after_sigwinch` in readline's display.c), but not the
+/// prompt lines before it. With `.true`, this is the first row of the
+/// whole prompt, so for this two-line prompt it returns the row of
+/// "~/src", not the cursor's row:
 ///
 /// ```
 /// ~/src         (.prompt)
@@ -2621,7 +2625,14 @@ fn promptRedrawStart(
     return switch (redraw) {
         .false => null,
 
-        .last => self.cursor.page_pin.left(self.cursor.x),
+        .last => start: {
+            var first = self.cursor.page_pin.left(self.cursor.x);
+            while (first.up(1)) |above| {
+                if (!above.rowAndCell().row.wrap) break;
+                first = above;
+            }
+            break :start first;
+        },
         .true => start: {
             var it = self.cursor.page_pin.promptIterator(.left_up, null);
             break :start it.next() orelse {
@@ -2637,8 +2648,8 @@ fn promptRedrawStart(
 
 /// Clear the prompt that starts at `start`, as returned by
 /// promptRedrawStart, so the shell can redraw it. With `.last`, this
-/// clears only the row of `start`. With `.true`, it clears that row and
-/// every row below it.
+/// clears the line that starts there: its row and each row it wraps
+/// onto. With `.true`, it clears that row and every row below it.
 fn clearPromptForRedraw(
     self: *Screen,
     start: Pin,
@@ -2651,12 +2662,13 @@ fn clearPromptForRedraw(
     while (it.next()) |pin| {
         const page = pin.node.page();
         const row = pin.rowAndCell().row;
+        const wraps = row.wrap;
         const cells = page.getCells(row);
         self.clearCells(page, row, cells);
 
         switch (redraw) {
             .false => unreachable,
-            .last => break,
+            .last => if (!wraps) break,
             .true => {},
         }
     }
@@ -2665,21 +2677,43 @@ fn clearPromptForRedraw(
 /// The prompt clear that Terminal.settlePromptRedraw runs after a resize
 /// that kept the prompt (`prompt_redraw_waits_for_shell`). The resize did
 /// not blank the prompt (PageList.Resize.blank), so a column reflow may
-/// have wrapped it onto more rows than the shell drew: `rows_before`
-/// counts the rows it had then, and the cursor moves up by the difference
-/// so the shell's redraw (zsh moves up the rows it drew) leaves no rows
-/// blank.
+/// have wrapped it onto more rows than the shell drew, or joined it onto
+/// fewer. The shell moves up the rows it drew (zsh to the prompt's first
+/// row, readline to its line's first row) before it redraws, so the
+/// cursor goes back to that many rows below the prompt's start
+/// (`rows_before`), as a blank reflow would have kept it. Moving down
+/// past the bottom scrolls, as the rows the blank reflow keeps would
+/// have. Otherwise zsh's move up lands on the rows above the prompt and
+/// erases them, or below the prompt's first row and leaves a copy of it.
 fn clearPromptAtCursor(
     self: *Screen,
     redraw: osc.semantic_prompt.Redraw,
     rows_before: ?usize,
 ) void {
     const start = self.promptRedrawStart(redraw) orelse return;
-    const rows_after = if (redraw == .true) self.cursorRowsBelow(start) else null;
+    const rows_after = self.cursorRowsBelow(start);
     self.clearPromptForRedraw(start, redraw);
     const before = rows_before orelse return;
     const after = rows_after orelse return;
-    if (after > before) self.cursorUp(@intCast(@min(after - before, self.cursor.y)));
+    if (after > before) {
+        self.cursorUp(@intCast(@min(after - before, self.cursor.y)));
+    } else if (after < before) {
+        self.cursorDownScrolling(before - after);
+    }
+}
+
+/// Move the cursor down `n` rows. Rows past the bottom scroll the screen
+/// up as linefeeds would, into scrollback when there is one.
+fn cursorDownScrolling(self: *Screen, n: usize) void {
+    const room: usize = self.pages.rows - 1 - self.cursor.y;
+    const down = @min(n, room);
+    if (down > 0) self.cursorDown(@intCast(down));
+    for (0..n - down) |_| {
+        self.cursorDownScroll() catch |err| {
+            log.warn("prompt clear could not scroll for the shell's rows err={}", .{err});
+            return;
+        };
+    }
 }
 
 /// The prompt clear of a resize, run later (Terminal.settlePromptRedraw):
@@ -2706,12 +2740,14 @@ pub fn clearPromptAfterResize(
     };
 }
 
-/// Rows from the start of the prompt the cursor is in down to the cursor's
-/// row, or null if the cursor isn't at a prompt.
-pub fn cursorPromptRows(self: *const Screen) ?usize {
-    if (self.cursor.semantic_content == .output) return null;
-    var it = self.cursor.page_pin.promptIterator(.left_up, null);
-    return self.cursorRowsBelow(it.next() orelse return null);
+/// Rows from the first row the shell redraws (promptRedrawStart) down to
+/// the cursor's row, or null if the cursor isn't at a prompt the shell
+/// redraws.
+pub fn cursorPromptRedrawRows(
+    self: *const Screen,
+    redraw: osc.semantic_prompt.Redraw,
+) ?usize {
+    return self.cursorRowsBelow(self.promptRedrawStart(redraw) orelse return null);
 }
 
 /// Rows from start down to the cursor's row, or null if start is below it.
