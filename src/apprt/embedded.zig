@@ -2731,6 +2731,31 @@ pub const CAPI = struct {
         return true;
     }
 
+    /// The screen digest of a manual surface's active screen. See
+    /// ghostty.h.
+    export fn ghostty_surface_screen_digest(
+        surface: *Surface,
+        out: ?*apprt.SurfaceScreenDigest,
+        row_hashes: ?[*]u64,
+        row_hashes_len: usize,
+    ) bool {
+        const out_ptr = out orelse return false;
+        const rows: []u64 = if (row_hashes_len == 0)
+            &.{}
+        else
+            (row_hashes orelse return false)[0..row_hashes_len];
+        const header, const complete = surface.core_surface.io.screenDigest(rows) catch return false;
+        out_ptr.* = .{
+            .version = terminal.screen_digest.version,
+            .alternate = header.alternate,
+            .columns = header.cols,
+            .rows = header.rows,
+            .cursor_x = header.cursor_x,
+            .cursor_y = header.cursor_y,
+        };
+        return complete;
+    }
+
     /// Encode the terminal of a manual surface as a snapshot and pass
     /// the bytes to `write_cb` before returning. See ghostty.h.
     export fn ghostty_surface_encode_snapshot(

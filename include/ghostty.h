@@ -578,7 +578,8 @@ typedef enum {
 // - Call every surface function on the main (app) thread, including
 //   ghostty_surface_set_size, except the output functions:
 //   ghostty_surface_process_output, ghostty_surface_set_grid,
-//   ghostty_surface_restore_snapshot and ghostty_surface_encode_snapshot.
+//   ghostty_surface_restore_snapshot, ghostty_surface_encode_snapshot
+//   and ghostty_surface_screen_digest.
 // - Call the output functions from one serial queue that is not the
 //   main thread, in the order of the owner's byte stream.
 // - Never wait synchronously for that queue from the main thread or from
@@ -599,7 +600,7 @@ typedef enum {
 // - The terminal lock. The renderer thread holds it while it copies the
 //   terminal state for a frame (CPU work), and the output queue holds it
 //   for one 64 KiB slice of output, one snapshot restore swap or history
-//   page, or one snapshot encode. Main thread input and resize calls
+//   page, one snapshot encode, or one screen digest. Main thread input and resize calls
 //   take it. One exception reaches the GPU: when Kitty image placements
 //   changed (or a snapshot was restored), the frame copy also takes the
 //   draw lock, which a synchronous draw (ghostty_surface_draw, or the
@@ -719,6 +720,23 @@ typedef struct {
   // while the grid is not locked.
   uint64_t generation;
 } ghostty_surface_grid_s;
+
+// The length-independent part of a surface's screen digest, see
+// ghostty_surface_screen_digest.
+#define GHOSTTY_SURFACE_SCREEN_DIGEST_VERSION 1
+typedef struct {
+  // The digest algorithm version, GHOSTTY_SURFACE_SCREEN_DIGEST_VERSION
+  // (equal to GHOSTTY_TERMINAL_SCREEN_DIGEST_VERSION).
+  uint32_t version;
+  // The active screen is the alternate screen.
+  bool alternate;
+  // The active screen's grid.
+  uint16_t columns;
+  uint16_t rows;
+  // The cursor within the active area (not the viewport).
+  uint16_t cursor_x;
+  uint16_t cursor_y;
+} ghostty_surface_screen_digest_s;
 
 // The most curve samples a ghostty_color_transition_s carries.
 #define GHOSTTY_COLOR_TRANSITION_MAX_SAMPLES 64
@@ -2053,6 +2071,31 @@ GHOSTTY_API bool ghostty_surface_history_digest(
     uint64_t* GHOSTTY_NULLABLE history_rows,
     uint8_t* GHOSTTY_NULLABLE out,
     size_t out_len);
+
+// The screen digest of a MANUAL or MANUAL_MIRROR surface's active screen:
+// the same values as ghostty_terminal_screen_digest computes for a
+// libghostty-vt terminal (see ghostty/vt/terminal.h). The digest names what
+// the active area (not the viewport) shows, cell by cell, with no colors,
+// styles or cursor style, so a mirror can compare it with its owner's
+// although it applies its own color and cursor policy: the active screen
+// (primary or alternate), its grid, the cursor and one 64-bit hash per
+// active row, top to bottom.
+//
+// This is an output function (see the threading contract above): call it
+// from the output queue, so the digest describes the output parsed so far,
+// in the order of the owner's byte stream. It takes the terminal lock.
+//
+// out receives the header. row_hashes receives the row hashes when
+// row_hashes_len is at least out->rows. Returns true when both were
+// written. Returns false for an EXEC surface or a NULL out (nothing
+// written), and for a row_hashes too short for the active rows: out is
+// written then, and row_hashes is left alone, so the caller can call again
+// with out->rows entries.
+GHOSTTY_API bool ghostty_surface_screen_digest(
+    ghostty_surface_t,
+    ghostty_surface_screen_digest_s* GHOSTTY_NULLABLE out,
+    uint64_t* GHOSTTY_NULLABLE row_hashes,
+    size_t row_hashes_len);
 
 // Encode the terminal of a MANUAL or MANUAL_MIRROR surface as a snapshot
 // (READY prefix, HISTORY records, or COMPLETE) and pass the bytes to

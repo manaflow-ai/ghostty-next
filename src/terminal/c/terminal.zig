@@ -32,6 +32,7 @@ const search_c = @import("search.zig");
 const selection_c = @import("selection.zig");
 const style_c = @import("style.zig");
 const history_digest = @import("../history_digest.zig");
+const screen_digest = @import("../screen_digest.zig");
 const CursorStyle = @import("types.zig").CursorStyle;
 const color = @import("../color.zig");
 const clipboard = @import("../clipboard.zig");
@@ -2028,6 +2029,41 @@ pub fn history_digest_compute(
     return .success;
 }
 
+/// C: GhosttyTerminalScreenDigest
+pub const ScreenDigest = extern struct {
+    size: usize = @sizeOf(ScreenDigest),
+    version: u32 = 0,
+    alternate: bool = false,
+    cols: u16 = 0,
+    rows: u16 = 0,
+    cursor_x: u16 = 0,
+    cursor_y: u16 = 0,
+};
+
+/// C: ghostty_terminal_screen_digest. See screen_digest.zig.
+pub fn screen_digest_compute(
+    terminal_: Terminal,
+    out_: ?*ScreenDigest,
+    out_row_hashes_: ?[*]u64,
+    out_row_hashes_len: usize,
+) callconv(lib.calling_conv) Result {
+    const wrapper = terminal_ orelse return .invalid_value;
+    const out = out_ orelse return .invalid_value;
+    if (out.size < @sizeOf(ScreenDigest)) return .invalid_value;
+    const rows: []u64 = if (out_row_hashes_len == 0)
+        &.{}
+    else
+        (out_row_hashes_ orelse return .invalid_value)[0..out_row_hashes_len];
+    const header, const complete = screen_digest.terminal(wrapper.terminal, rows);
+    out.version = screen_digest.version;
+    out.alternate = header.alternate;
+    out.cols = header.cols;
+    out.rows = header.rows;
+    out.cursor_x = header.cursor_x;
+    out.cursor_y = header.cursor_y;
+    return if (complete) .success else .out_of_space;
+}
+
 /// C: GhosttyKittyReplayStats
 pub const KittyReplayStats = extern struct {
     size: usize = @sizeOf(KittyReplayStats),
@@ -3773,6 +3809,62 @@ test "history digest" {
     try testing.expectEqual(Result.invalid_value, history_digest_compute(a, null, &digest_a, digest_a.len));
     try testing.expectEqual(Result.invalid_value, history_digest_compute(a, &rows_a, null, digest_a.len));
     try testing.expectEqual(Result.invalid_value, history_digest_compute(a, &rows_a, &digest_a, 31));
+}
+
+test "screen digest" {
+    var a: Terminal = null;
+    var b: Terminal = null;
+    try testing.expectEqual(Result.success, new(&lib.alloc.test_allocator, &a, 30, 4));
+    defer free(a);
+    try testing.expectEqual(Result.success, new(&lib.alloc.test_allocator, &b, 30, 4));
+    defer free(b);
+
+    const bytes = "\x1b[31mone\x1b[m\r\ntwo\r\nthree";
+    vt_write(a, bytes.ptr, bytes.len);
+    vt_write(b, bytes.ptr, bytes.len);
+
+    var da: ScreenDigest = .{};
+    var db: ScreenDigest = .{};
+    var ra: [4]u64 = undefined;
+    var rb: [4]u64 = undefined;
+    try testing.expectEqual(Result.success, screen_digest_compute(a, &da, &ra, ra.len));
+    try testing.expectEqual(Result.success, screen_digest_compute(b, &db, &rb, rb.len));
+    try testing.expectEqual(screen_digest.version, da.version);
+    try testing.expectEqual(@as(u16, 30), da.cols);
+    try testing.expectEqual(@as(u16, 4), da.rows);
+    try testing.expectEqual(@as(u16, 5), da.cursor_x);
+    try testing.expectEqual(@as(u16, 2), da.cursor_y);
+    try testing.expect(!da.alternate);
+    try testing.expectEqualSlices(u64, &ra, &rb);
+
+    // The same values as the Zig function, which the embedded surface uses.
+    var zig_rows: [4]u64 = undefined;
+    const zig_header, const zig_complete = screen_digest.terminal(a.?.terminal, &zig_rows);
+    try testing.expect(zig_complete);
+    try testing.expectEqual(zig_header.cursor_x, da.cursor_x);
+    try testing.expectEqualSlices(u64, &zig_rows, &ra);
+
+    // One changed cell changes that row only.
+    const change = "\x1b[2;1HT\x1b[3;6H";
+    vt_write(b, change.ptr, change.len);
+    try testing.expectEqual(Result.success, screen_digest_compute(b, &db, &rb, rb.len));
+    try testing.expectEqual(ra[0], rb[0]);
+    try testing.expect(ra[1] != rb[1]);
+    try testing.expectEqualSlices(u64, ra[2..], rb[2..]);
+
+    // Too few row slots: the header, no rows, out of space.
+    var short: [3]u64 = .{ 1, 1, 1 };
+    var dshort: ScreenDigest = .{};
+    try testing.expectEqual(Result.out_of_space, screen_digest_compute(a, &dshort, &short, short.len));
+    try testing.expectEqual(@as(u16, 4), dshort.rows);
+    try testing.expectEqualSlices(u64, &.{ 1, 1, 1 }, &short);
+
+    // Bad arguments write nothing.
+    var small: ScreenDigest = .{ .size = 8 };
+    try testing.expectEqual(Result.invalid_value, screen_digest_compute(null, &da, &ra, ra.len));
+    try testing.expectEqual(Result.invalid_value, screen_digest_compute(a, null, &ra, ra.len));
+    try testing.expectEqual(Result.invalid_value, screen_digest_compute(a, &small, &ra, ra.len));
+    try testing.expectEqual(Result.invalid_value, screen_digest_compute(a, &da, null, 4));
 }
 
 test "resize null" {
