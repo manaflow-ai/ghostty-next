@@ -5367,7 +5367,7 @@ pub fn resize(
         .cols = self.cols,
         .rows = self.rows,
         .redraw = prompt_redraw,
-        .rows_before = if (prompt_redraw == .true) primary.cursorPromptRows() else null,
+        .rows_before = primary.cursorPromptRedrawRows(prompt_redraw),
     } else null;
 
     try primary.resize(.{
@@ -5491,8 +5491,9 @@ pub fn resize(
     };
 }
 
-/// The grid the shell last drew its prompt at, and that prompt's rows down
-/// to the cursor at that grid, kept from the first resize the shell has not
+/// The grid the shell last drew its prompt at, and the rows from the first
+/// row the shell redraws (the prompt's, or with `.last` its line's) down to
+/// the cursor at that grid, kept from the first resize the shell has not
 /// answered yet.
 pub const PromptRedrawPending = struct {
     cols: size.CellCountInt,
@@ -18812,6 +18813,148 @@ test "Terminal: a stream byte settles a waiting prompt clear" {
     }
 }
 
+test "Terminal: resize prompt redraw keeps the rows above a prompt that widening joins when the clear waits for the shell" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 6 });
+    defer t.deinit(alloc);
+    t.flags.prompt_redraw_waits_for_shell = true;
+
+    // zsh drew its prompt and the typed text on two rows.
+    try t.printString("out");
+    t.carriageReturn();
+    try t.linefeed();
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    try t.printString("$ ");
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try t.printString("abcdefghijkl");
+
+    // Widening joins them onto one row, but zsh's redraw moves up the one
+    // row it drew below the prompt's start, so the clear puts the cursor
+    // back that far. Otherwise the move up lands on "out" and erases it.
+    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
+    t.settlePromptRedraw();
+    t.carriageReturn();
+    t.cursorUp(1);
+    t.eraseDisplay(.below, false);
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    try t.printString("$ ");
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try t.printString("abcdefghijkl");
+
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("out\n$ abcdefghijkl", str);
+}
+
+test "Terminal: resize prompt redraw scrolls for the rows zsh drew when widening joins a prompt at the bottom and the clear waits for the shell" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 10, .rows = 3 });
+    defer t.deinit(alloc);
+    t.flags.prompt_redraw_waits_for_shell = true;
+
+    try t.printString("o1");
+    t.carriageReturn();
+    try t.linefeed();
+    try t.printString("o2");
+    t.carriageReturn();
+    try t.linefeed();
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    try t.printString("$ ");
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try t.printString("abcdefghijkl");
+
+    // The joined prompt is on the bottom row, so the row zsh drew below
+    // its start is made by scrolling, as the blank reflow of a clear that
+    // does not wait keeps it.
+    try t.resize(alloc, .{ .cols = 20, .rows = 3 });
+    try testing.expectEqual(@as(size.CellCountInt, 2), t.screens.active.cursor.y);
+    t.settlePromptRedraw();
+    t.carriageReturn();
+    t.cursorUp(1);
+    t.eraseDisplay(.below, false);
+    try t.semanticPrompt(.init(.fresh_line_new_prompt));
+    try t.printString("$ ");
+    try t.semanticPrompt(.init(.end_prompt_start_input));
+    try t.printString("abcdefghijkl");
+
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    try testing.expectEqualStrings("o1\no2\n$ abcdefghijkl", str);
+}
+
+test "Terminal: resize prompt redraw keeps one copy of a wrapped bash line after readline's redraw" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+
+    // Bash with Ghostty's integration (redraw=last): a two-line prompt and
+    // input that wrapped onto a second row at 12 columns.
+    const bash_wrapped = "out\r\n" ++
+        "\x1b]133;A;redraw=last;cl=line\x07" ++ "first" ++ "\r\n" ++
+        "\x1b]133;P;k=s\x07" ++ "abcdefghijklmno";
+
+    // readline's SIGWINCH redraw (_rl_redisplay_after_sigwinch): clear
+    // each row of the line it drew, from its last row up to its first
+    // (_rl_last_v_pos rows up), then repaint the prompt's last line and
+    // the input. It never repaints "first".
+    const redraw = "\r\x1b[K" ++ "\x1b[A" ++ "\r\x1b[K" ++ "abcdefghijklmno";
+
+    const cases = [_]struct {
+        new_cols: size.CellCountInt,
+        new_rows: size.CellCountInt = 6,
+        waits: bool,
+        text: []const u8,
+    }{
+        .{ .new_cols = 6, .waits = false, .text = "out\nfirst\nabcdef\nghijkl\nmno" },
+        .{ .new_cols = 20, .waits = false, .text = "out\nfirst\nabcdefghijklmno" },
+        .{ .new_cols = 6, .waits = true, .text = "out\nfirst\nabcdef\nghijkl\nmno" },
+        .{ .new_cols = 20, .waits = true, .text = "out\nfirst\nabcdefghijklmno" },
+
+        // Only the row count changes: no reflow, so the clear follows the
+        // line's wrap flags.
+        .{ .new_cols = 12, .new_rows = 4, .waits = false, .text = "out\nfirst\nabcdefghijkl\nmno" },
+        .{ .new_cols = 12, .new_rows = 4, .waits = true, .text = "out\nfirst\nabcdefghijkl\nmno" },
+    };
+
+    for (cases) |case| {
+        var t = try init(io_impl, alloc, .{ .cols = 12, .rows = 6 });
+        defer t.deinit(alloc);
+        t.flags.prompt_redraw_waits_for_shell = case.waits;
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(bash_wrapped);
+
+        try t.resize(alloc, .{ .cols = case.new_cols, .rows = case.new_rows });
+        s.nextSlice(redraw);
+
+        const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(str);
+        try testing.expectEqualStrings(case.text, str);
+    }
+}
+
+test "Terminal: resize prompt redraw last keeps output that wrapped onto a 133;P prompt's row" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 12, .rows = 6 });
+    defer t.deinit(alloc);
+    t.flags.shell_redraws_prompt = .last;
+
+    // Output soft-wraps onto a second row, and a 133;P prompt (no fresh
+    // line) starts after it on that row. The clear starts at the cursor's
+    // row and never walks up into the output above the prompt.
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("abcdefghijklmnop" ++ "\x1b]133;P;k=i\x07" ++ "$ ");
+
+    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
+
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    try testing.expectEqualStrings("abcdefghijkl", str);
+}
+
 test "Terminal: OSC133P k=i after a PS2 line of input still starts a prompt" {
     const alloc = testing.allocator;
     const io_impl = testing.io;
@@ -19447,8 +19590,9 @@ test "Terminal: resize prompt redraw clears prompts that reflow splits or joins"
         "\x1b]133;A;redraw=last;cl=line\x07" ++ "first" ++ "\r\n" ++
         "\x1b]133;P;k=s\x07" ++ "abcdefghij";
 
-    // The same, but the input wrapped, so the cursor's row continues a
-    // row that bash won't redraw.
+    // The same, but the input wrapped onto a second row. readline redraws
+    // the whole line, both rows (_rl_redisplay_after_sigwinch moves up to
+    // the line's first row), so both are cleared.
     const bash_wrapped = "out\r\n" ++
         "\x1b]133;A;redraw=last;cl=line\x07" ++ "first" ++ "\r\n" ++
         "\x1b]133;P;k=s\x07" ++ "abcdefghijklmno";
@@ -19470,12 +19614,8 @@ test "Terminal: resize prompt redraw clears prompts that reflow splits or joins"
         .{ .input = one_line, .cols = 30, .new_cols = 8, .text = "out", .x = 7, .y = 1 },
         .{ .input = one_line, .cols = 30, .new_cols = 40, .text = "out", .x = 20, .y = 1 },
         .{ .input = bash, .cols = 12, .new_cols = 6, .text = "out\nfirst", .x = 5, .y = 2 },
-        .{ .input = bash_wrapped, .cols = 12, .new_cols = 20, .text = "out\nfirst\nabcdefghijkl", .x = 3, .y = 3 },
-
-        // The wrapped line above the cursor now takes one more row. Reflow
-        // keeps the same number of rows below the cursor, so the top row
-        // moves into scrollback.
-        .{ .input = bash_wrapped, .cols = 12, .new_cols = 6, .text = "out\nfirst\nabcdef\nghijkl", .x = 3, .y = 3 },
+        .{ .input = bash_wrapped, .cols = 12, .new_cols = 20, .text = "out\nfirst", .x = 3, .y = 3 },
+        .{ .input = bash_wrapped, .cols = 12, .new_cols = 6, .text = "out\nfirst", .x = 3, .y = 3 },
     };
 
     for (cases) |case| {

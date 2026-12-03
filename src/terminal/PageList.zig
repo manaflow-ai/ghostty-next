@@ -1320,8 +1320,9 @@ pub const Resize = struct {
         extent: Extent,
 
         pub const Extent = enum {
-            /// Only the row of `start`.
-            row,
+            /// The line that starts at `start`: its row and each row it
+            /// wraps onto.
+            line,
 
             /// The row of `start` and every row below it.
             to_bottom,
@@ -1578,9 +1579,10 @@ fn resizeCols(
             }
 
             if (blanking) {
+                const wraps = row.rowAndCell().row.wrap;
                 try reflow_cursor.reflowBlankRow(self, row);
                 switch (opts.blank.?.extent) {
-                    .row => blanking = false,
+                    .line => blanking = wraps,
                     .to_bottom => {},
                 }
             } else try reflow_cursor.reflowRow(

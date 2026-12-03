@@ -132,6 +132,11 @@ jobs:
           zig build test-lib-vt \
             -Dtest-filter="Terminal: OSC133" \
             -Dtest-filter="Terminal: narrowing a multi-line prompt" \
+            -Dtest-filter="Terminal: resize prompt redraw" \
+            -Dtest-filter="when the clear waits for the shell" \
+            -Dtest-filter="when the clear does not wait" \
+            -Dtest-filter="settles a waiting prompt clear" \
+            -Dtest-filter="PROMPT_REDRAW round trip" \
             -Dtest-filter="set shell redraws prompt" \
             -Dtest-filter="PageList resize reflow" \
             -Dtest-filter="Screen: resize" \
