@@ -2628,8 +2628,14 @@ fn promptRedrawStart(
         .false => null,
 
         .last => start: {
+            // Never above the prompt's own first row: a prompt mark that
+            // does no fresh line (133;P) can start on a row that output
+            // soft-wrapped onto.
+            var prompts = self.cursor.page_pin.promptIterator(.left_up, null);
+            const top = prompts.next();
             var first = self.cursor.page_pin.left(self.cursor.x);
             while (first.up(1)) |above| {
+                if (top) |t| if (t.node == first.node and t.y == first.y) break;
                 if (!above.rowAndCell().row.wrap) break;
                 first = above;
             }
