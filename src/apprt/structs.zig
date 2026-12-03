@@ -283,6 +283,23 @@ pub const SurfaceGrid = extern struct {
     generation: u64,
 };
 
+/// The header of a surface's screen digest, as written by
+/// ghostty_surface_screen_digest (terminal/screen_digest.zig).
+///
+/// If this is changed, you must also update ghostty.h
+/// (ghostty_surface_screen_digest_s).
+pub const SurfaceScreenDigest = extern struct {
+    /// The digest algorithm version (GHOSTTY_SURFACE_SCREEN_DIGEST_VERSION).
+    version: u32,
+    /// The active screen is the alternate screen.
+    alternate: bool,
+    columns: u16,
+    rows: u16,
+    /// The cursor within the active area.
+    cursor_x: u16,
+    cursor_y: u16,
+};
+
 /// Which part of a terminal snapshot an embedded surface encodes or
 /// restores.
 ///
@@ -452,6 +469,24 @@ test "ghostty.h surface grid" {
     try testing.expectEqual(@offsetOf(SurfaceGrid, "rows"), @offsetOf(T, "rows"));
     try testing.expectEqual(@offsetOf(SurfaceGrid, "generation"), @offsetOf(T, "generation"));
     try testing.expectEqual(@sizeOf(SurfaceGrid), @sizeOf(T));
+}
+
+test "ghostty.h screen digest" {
+    const testing = std.testing;
+    const c = @import("ghostty-h");
+    const T = c.ghostty_surface_screen_digest_s;
+    const S = SurfaceScreenDigest;
+    try testing.expectEqual(@offsetOf(S, "version"), @offsetOf(T, "version"));
+    try testing.expectEqual(@offsetOf(S, "alternate"), @offsetOf(T, "alternate"));
+    try testing.expectEqual(@offsetOf(S, "columns"), @offsetOf(T, "columns"));
+    try testing.expectEqual(@offsetOf(S, "rows"), @offsetOf(T, "rows"));
+    try testing.expectEqual(@offsetOf(S, "cursor_x"), @offsetOf(T, "cursor_x"));
+    try testing.expectEqual(@offsetOf(S, "cursor_y"), @offsetOf(T, "cursor_y"));
+    try testing.expectEqual(@sizeOf(S), @sizeOf(T));
+    try testing.expectEqual(
+        @as(u32, terminal.screen_digest.version),
+        @as(u32, c.GHOSTTY_SURFACE_SCREEN_DIGEST_VERSION),
+    );
 }
 
 test "ghostty.h SurfaceIoMode" {

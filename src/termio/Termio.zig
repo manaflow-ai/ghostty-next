@@ -1608,6 +1608,20 @@ pub fn historyDigest(self: *Termio) !terminalpkg.history_digest.Digest {
     return terminalpkg.history_digest.terminal(&self.terminal);
 }
 
+/// The screen digest of the live terminal's active screen
+/// (`terminalpkg.screen_digest`): the header, and the row hashes in
+/// `out[0..rows]` when `out` holds the active rows (else false, `out`
+/// untouched). Takes the terminal lock.
+pub fn screenDigest(
+    self: *Termio,
+    out: []u64,
+) !terminalpkg.screen_digest.Result {
+    if (self.backend != .manual) return error.NotManual;
+    self.renderer_state.mutex.lockUncancelable(global.io());
+    defer self.renderer_state.mutex.unlock(global.io());
+    return terminalpkg.screen_digest.terminal(&self.terminal, out);
+}
+
 /// Apply the surface's config as local policy to a terminal of a manual
 /// backend restored from the owner's snapshot: Kitty image storage and
 /// in-band loading, the scrollback byte and line limits, the default

@@ -48,6 +48,15 @@
  */
 #define GHOSTTY_TERMINAL_HISTORY_DIGEST_WINDOW_ROWS 64
 
+/**
+ * Version of the screen digest algorithm that
+ * ghostty_terminal_screen_digest() implements (the `version` field it
+ * writes). Compare digests only of equal versions.
+ *
+ * @ingroup terminal
+ */
+#define GHOSTTY_TERMINAL_SCREEN_DIGEST_VERSION 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -3723,6 +3732,76 @@ GHOSTTY_API GhosttyResult ghostty_terminal_history_digest(
     uint64_t* out_history_rows,
     uint8_t* out_digest,
     size_t out_digest_len);
+
+/**
+ * The header of a screen digest, written by ghostty_terminal_screen_digest().
+ *
+ * This struct uses the sized-struct ABI pattern. Initialize with
+ * GHOSTTY_INIT_SIZED(GhosttyTerminalScreenDigest). The call does not change
+ * `size`.
+ *
+ * @ingroup terminal
+ */
+typedef struct {
+  /** Size of this struct in bytes. */
+  size_t size;
+  /** The algorithm version, GHOSTTY_TERMINAL_SCREEN_DIGEST_VERSION. */
+  uint32_t version;
+  /** The active screen is the alternate screen. */
+  bool alternate;
+  /** The active screen's column count. */
+  uint16_t cols;
+  /** The active screen's row count: the number of row hashes. */
+  uint16_t rows;
+  /** The cursor column within the active area. */
+  uint16_t cursor_x;
+  /** The cursor row within the active area (not the viewport). */
+  uint16_t cursor_y;
+} GhosttyTerminalScreenDigest;
+
+/**
+ * Compute the screen digest of the terminal's active screen: what its active
+ * area (not the viewport) shows, cell by cell, independent of colors,
+ * styles and the cursor's style, so a mirror that applies its own color and
+ * cursor policy can compare it with its owner's at the same point of the
+ * byte stream.
+ *
+ * The digest is a header (`out`: the active screen key, its grid and the
+ * cursor) and one 64-bit hash per active row, top to bottom
+ * (`out_row_hashes`). A row hash is std.hash.Wyhash with a fixed seed over
+ * the row's wrap and wrap-continuation flags and, for each cell, its width
+ * marker, first codepoint (0 for an empty or background-only cell) and
+ * further grapheme codepoints (the cell bytes of
+ * ghostty_terminal_history_digest()). Styles, colors, hyperlinks,
+ * protection, semantic marks and the cursor's style, visibility and pending
+ * wrap are not hashed. See src/terminal/screen_digest.zig.
+ *
+ * The embedded surface computes the same values with
+ * ghostty_surface_screen_digest() (ghostty.h).
+ *
+ * The caller must serialize this operation with all other access to the
+ * same terminal.
+ *
+ * @param terminal Terminal to read from (must not be NULL)
+ * @param[out] out The header (must not be NULL; initialize it with
+ *             GHOSTTY_INIT_SIZED)
+ * @param[out] out_row_hashes Row hash destination (may be NULL only when
+ *             out_row_hashes_len is 0)
+ * @param out_row_hashes_len Entries in out_row_hashes
+ * @return GHOSTTY_SUCCESS when the header and every row hash were written;
+ *         GHOSTTY_OUT_OF_SPACE when out_row_hashes holds fewer than
+ *         `out->rows` entries (the header is written, the row hashes are
+ *         not: call again with `out->rows` entries); GHOSTTY_INVALID_VALUE
+ *         for a NULL terminal or out, a too-small `out->size`, or a NULL
+ *         out_row_hashes with a nonzero length (nothing is written)
+ *
+ * @ingroup terminal
+ */
+GHOSTTY_API GhosttyResult ghostty_terminal_screen_digest(
+    GhosttyTerminal terminal,
+    GhosttyTerminalScreenDigest* out,
+    uint64_t* out_row_hashes,
+    size_t out_row_hashes_len);
 
 /**
  * What ghostty_terminal_kitty_replay_encode() wrote.

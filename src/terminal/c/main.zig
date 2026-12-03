@@ -203,6 +203,7 @@ pub const terminal_free = terminal.free;
 pub const terminal_reset = terminal.reset;
 pub const terminal_resize = terminal.resize;
 pub const terminal_history_digest = terminal.history_digest_compute;
+pub const terminal_screen_digest = terminal.screen_digest_compute;
 pub const terminal_kitty_replay_encode = terminal.kitty_replay_encode;
 pub const terminal_kitty_image_generation = terminal.kitty_image_generation;
 pub const terminal_kitty_replay_apply = terminal.kitty_replay_apply;

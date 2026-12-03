@@ -37,6 +37,7 @@ pub const Selection = structs.Selection;
 pub const SurfaceSize = structs.SurfaceSize;
 pub const SurfaceIoMode = structs.SurfaceIoMode;
 pub const SurfaceGrid = structs.SurfaceGrid;
+pub const SurfaceScreenDigest = structs.SurfaceScreenDigest;
 pub const SurfaceSnapshotPhase = structs.SurfaceSnapshotPhase;
 pub const SurfaceLocalHistoryResult = structs.SurfaceLocalHistoryResult;
 pub const HostPresent = structs.HostPresent;

@@ -314,6 +314,7 @@ comptime {
         @export(&c.terminal_reset, .{ .name = "ghostty_terminal_reset" });
         @export(&c.terminal_resize, .{ .name = "ghostty_terminal_resize" });
         @export(&c.terminal_history_digest, .{ .name = "ghostty_terminal_history_digest" });
+        @export(&c.terminal_screen_digest, .{ .name = "ghostty_terminal_screen_digest" });
         @export(&c.terminal_kitty_replay_encode, .{ .name = "ghostty_terminal_kitty_replay_encode" });
         @export(&c.terminal_kitty_image_generation, .{ .name = "ghostty_terminal_kitty_image_generation" });
         @export(&c.terminal_kitty_replay_apply, .{ .name = "ghostty_terminal_kitty_replay_apply" });
