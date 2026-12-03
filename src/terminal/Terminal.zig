@@ -18934,6 +18934,27 @@ test "Terminal: resize prompt redraw keeps one copy of a wrapped bash line after
     }
 }
 
+test "Terminal: resize prompt redraw last keeps output that wrapped onto a 133;P prompt's row" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 12, .rows = 6 });
+    defer t.deinit(alloc);
+    t.flags.shell_redraws_prompt = .last;
+
+    // Output soft-wraps onto a second row, and a 133;P prompt (no fresh
+    // line) starts after it on that row. The clear starts at the cursor's
+    // row and never walks up into the output above the prompt.
+    var s = t.vtStream();
+    defer s.deinit();
+    s.nextSlice("abcdefghijklmnop" ++ "\x1b]133;P;k=i\x07" ++ "$ ");
+
+    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
+
+    const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+    defer alloc.free(str);
+    try testing.expectEqualStrings("abcdefghijkl", str);
+}
+
 test "Terminal: OSC133P k=i after a PS2 line of input still starts a prompt" {
     const alloc = testing.allocator;
     const io_impl = testing.io;
