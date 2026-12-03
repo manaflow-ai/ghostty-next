@@ -18902,6 +18902,7 @@ test "Terminal: resize prompt redraw keeps one copy of a wrapped bash line after
 
     const cases = [_]struct {
         new_cols: size.CellCountInt,
+        new_rows: size.CellCountInt = 6,
         waits: bool,
         text: []const u8,
     }{
@@ -18909,6 +18910,11 @@ test "Terminal: resize prompt redraw keeps one copy of a wrapped bash line after
         .{ .new_cols = 20, .waits = false, .text = "out\nfirst\nabcdefghijklmno" },
         .{ .new_cols = 6, .waits = true, .text = "out\nfirst\nabcdef\nghijkl\nmno" },
         .{ .new_cols = 20, .waits = true, .text = "out\nfirst\nabcdefghijklmno" },
+
+        // Only the row count changes: no reflow, so the clear follows the
+        // line's wrap flags.
+        .{ .new_cols = 12, .new_rows = 4, .waits = false, .text = "out\nfirst\nabcdefghijkl\nmno" },
+        .{ .new_cols = 12, .new_rows = 4, .waits = true, .text = "out\nfirst\nabcdefghijkl\nmno" },
     };
 
     for (cases) |case| {
@@ -18919,7 +18925,7 @@ test "Terminal: resize prompt redraw keeps one copy of a wrapped bash line after
         defer s.deinit();
         s.nextSlice(bash_wrapped);
 
-        try t.resize(alloc, .{ .cols = case.new_cols, .rows = 6 });
+        try t.resize(alloc, .{ .cols = case.new_cols, .rows = case.new_rows });
         s.nextSlice(redraw);
 
         const str = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });

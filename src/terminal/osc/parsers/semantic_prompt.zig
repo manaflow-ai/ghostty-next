@@ -315,7 +315,9 @@ pub const Redraw = enum(u2) {
     false,
 
     /// The shell supports redrawing only the LAST line of the prompt.
-    /// Ghostty will only clear the last line of the prompt on resize.
+    /// Ghostty will only clear the last line of the prompt on resize: the
+    /// cursor's line with every row it soft-wraps onto, which readline
+    /// repaints with the input.
     ///
     /// This is specifically introduced because Bash only redraws the last
     /// line. It is literally the only shell that does this and it does this

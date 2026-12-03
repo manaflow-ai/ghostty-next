@@ -2700,7 +2700,9 @@ fn clearPromptAtCursor(
     if (after > before) {
         self.cursorUp(@intCast(@min(after - before, self.cursor.y)));
     } else if (after < before) {
-        for (0..before - after) |_| {
+        // At most a screen: the shell's move up stops at the top row
+        // anyway, and a snapshot's count is not trusted to be small.
+        for (0..@min(before - after, self.pages.rows)) |_| {
             self.cursorDownOrScroll() catch |err| {
                 log.warn("prompt clear could not scroll for the shell's rows err={}", .{err});
                 break;
