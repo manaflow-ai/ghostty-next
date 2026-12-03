@@ -2087,8 +2087,8 @@ GHOSTTY_API bool ghostty_surface_history_digest(
 //
 // out receives the header. row_hashes receives the row hashes when
 // row_hashes_len is at least out->rows. Returns true when both were
-// written. Returns false for an EXEC surface or a NULL out (nothing
-// written), and for a row_hashes too short for the active rows: out is
+// written. Returns false for an EXEC surface, a NULL out, or a NULL
+// row_hashes with a nonzero row_hashes_len (nothing written), and for a row_hashes too short for the active rows: out is
 // written then, and row_hashes is left alone, so the caller can call again
 // with out->rows entries.
 GHOSTTY_API bool ghostty_surface_screen_digest(

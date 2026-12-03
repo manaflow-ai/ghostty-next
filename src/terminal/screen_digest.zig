@@ -77,8 +77,9 @@ pub fn header(t: *const Terminal) Header {
 
 /// The header of the terminal's active screen, and when `out` holds at
 /// least `rows` entries, the hash of each active row in `out[0..rows]`.
-/// Returns null, with `out` untouched, when it is too short; the caller
-/// then calls again with `header.rows` entries. Reading a compressed page
+/// The result's second field says whether the rows were written: false,
+/// with `out` untouched, when it is too short; the caller then calls again
+/// with `header.rows` entries. Reading a compressed page
 /// decompresses it (the active area is never compressed).
 pub fn terminal(t: *const Terminal, out: []u64) Result {
     const h = header(t);
