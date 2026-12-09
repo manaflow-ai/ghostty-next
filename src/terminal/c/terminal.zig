@@ -1523,6 +1523,7 @@ pub const Option = enum(c_int) {
     kitty_image_id_cursors = 1026,
     shell_redraws_prompt = 1027,
     prompt_redraw_waits_for_shell = 1028,
+    resize_anchors_frame_bottom = 1029,
 
     _,
 
@@ -1566,6 +1567,7 @@ pub const Option = enum(c_int) {
             .resize_pull_scrollback,
             .shell_redraws_prompt,
             .prompt_redraw_waits_for_shell,
+            .resize_anchors_frame_bottom,
             => ?*const bool,
             .kitty_image_medium_temp_file => ?*const lib.String,
             .apc_max_bytes,
@@ -1857,6 +1859,8 @@ fn setTyped(
             if (value) |ptr| ptr.* else kitty_clipboard.max_write_size,
         .resize_pull_scrollback => wrapper.terminal.flags.resize_pull_scrollback =
             if (value) |ptr| ptr.* else true,
+        .resize_anchors_frame_bottom => wrapper.terminal.flags.resize_anchors_frame_bottom =
+            if (value) |ptr| ptr.* else false,
         .shell_redraws_prompt => wrapper.terminal.flags.shell_redraws_prompt =
             if (value) |ptr| (if (ptr.*) .true else .false) else .false,
         .prompt_redraw_waits_for_shell => {
@@ -5142,6 +5146,30 @@ test "set resize pull scrollback" {
     // NULL restores the default.
     try testing.expectEqual(Result.success, set(t, .resize_pull_scrollback, null));
     try testing.expect(t.?.terminal.flags.resize_pull_scrollback);
+}
+
+test "set resize anchors frame bottom" {
+    var t: Terminal = null;
+    try testing.expectEqual(Result.success, new(
+        &lib.alloc.test_allocator,
+        &t,
+        80,
+        24,
+    ));
+    defer free(t);
+    try testing.expect(!t.?.terminal.flags.resize_anchors_frame_bottom);
+
+    const enabled = true;
+    try testing.expectEqual(Result.success, set(t, .resize_anchors_frame_bottom, &enabled));
+    try testing.expect(t.?.terminal.flags.resize_anchors_frame_bottom);
+
+    // A full reset keeps it: it is configuration.
+    t.?.terminal.fullReset();
+    try testing.expect(t.?.terminal.flags.resize_anchors_frame_bottom);
+
+    // NULL restores the default.
+    try testing.expectEqual(Result.success, set(t, .resize_anchors_frame_bottom, null));
+    try testing.expect(!t.?.terminal.flags.resize_anchors_frame_bottom);
 }
 
 test "set and get selection" {

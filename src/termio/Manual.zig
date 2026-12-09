@@ -70,6 +70,11 @@ pub fn initTerminal(_: *Manual, t: *terminal.Terminal) void {
     // GHOSTTY_TERMINAL_OPT_PROMPT_REDRAW_WAITS_FOR_SHELL). Wait here too, so
     // a size bounce the shell never answers keeps the prompt on both.
     t.flags.prompt_redraw_waits_for_shell = true;
+    // The host terminal keeps the end of a frame the program drew below its
+    // cursor at the bottom when the row count changes (cmux-tui sets
+    // GHOSTTY_TERMINAL_OPT_RESIZE_ANCHORS_FRAME_BOTTOM). Do the same here,
+    // so both terminals move the same rows in and out of scrollback.
+    t.flags.resize_anchors_frame_bottom = true;
 }
 
 pub fn threadEnter(

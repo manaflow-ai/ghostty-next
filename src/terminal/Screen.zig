@@ -2348,6 +2348,11 @@ pub const Resize = struct {
     /// Whether the resize may pull rows out of scrollback back into the
     /// active area. See PageList.Resize for details.
     pull_scrollback: bool = true,
+
+    /// Whether a change of the row count keeps the end of a frame the
+    /// program drew below its cursor at the bottom of the active area.
+    /// See PageList.Resize for details.
+    anchor_frame_bottom: bool = false,
 };
 
 const resize_tw = tripwire.module(enum {
@@ -2460,6 +2465,7 @@ pub inline fn resize(
             .pin = self.cursor.page_pin,
         },
         .pull_scrollback = opts.pull_scrollback,
+        .anchor_frame_bottom = opts.anchor_frame_bottom,
         .blank = if (prompt_pin) |p| .{
             .start = p,
             .extent = switch (opts.prompt_redraw) {
