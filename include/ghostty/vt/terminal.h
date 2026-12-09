@@ -2810,6 +2810,40 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * Input type: bool*
    */
   GHOSTTY_TERMINAL_OPT_PROMPT_REDRAW_WAITS_FOR_SHELL = 1028,
+
+  /**
+   * Whether a change of the row count keeps the end of a frame the program
+   * drew below its cursor at the bottom of the primary screen. A program
+   * that draws its whole picture on the primary screen, parks the cursor
+   * above the picture's end (an input line with status rows below it) and
+   * repaints only the visible rows after a resize counts on the rows above
+   * them being in scrollback. When true and a row below the cursor row has
+   * text: with fewer rows, the first blank row below that text is kept (it
+   * is the picture's last line), so the rows that leave the screen all go
+   * to scrollback; with more rows, a picture that reaches the last two
+   * rows gets its rows back out of scrollback, as if the cursor were on
+   * the last row. Without this, each such resize either drops one row of
+   * the picture or leaves rows both on screen and in scrollback.
+   *
+   * With more rows, only rows the running command drew come back: the
+   * pull stops below the last row a shell marked as its prompt (OSC 133)
+   * and blank rows fill the rest, so a program that then clears the
+   * screen and paints a shorter picture from the top erases nothing
+   * older. With no prompt mark above the picture, older rows come back
+   * too and such a repaint drops them from scrollback.
+   *
+   * A row counts as blank when it has no text; a row with only a
+   * background color is blank. A shell prompt (no text below the cursor
+   * row) and a picture that does not reach the bottom keep the rules
+   * they had.
+   *
+   * Defaults to false. A full reset keeps the value.
+   * GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK set to false still keeps
+   * rows in scrollback. A NULL value pointer sets false.
+   *
+   * Input type: bool*
+   */
+  GHOSTTY_TERMINAL_OPT_RESIZE_ANCHORS_FRAME_BOTTOM = 1029,
   GHOSTTY_TERMINAL_OPT_MAX_VALUE = GHOSTTY_ENUM_MAX_VALUE,
 } GhosttyTerminalOption;
 

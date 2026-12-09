@@ -157,6 +157,15 @@ flags: packed struct {
     /// rather than terminal state so it is preserved across a full reset.
     resize_pull_scrollback: bool = true,
 
+    /// Whether a change of the row count keeps the end of a frame the
+    /// program drew below its cursor at the bottom of the primary screen's
+    /// active area (PageList.Resize.anchor_frame_bottom). A program that
+    /// repaints only its visible rows after a resize (an inline renderer
+    /// with a parked cursor) then finds every other row of its picture in
+    /// scrollback exactly once. The alternate screen has no scrollback, so
+    /// it never uses this. This is configuration, so a full reset keeps it.
+    resize_anchors_frame_bottom: bool = false,
+
     /// Put the prompt clear of a resize (shell_redraws_prompt) off until the
     /// shell sends its next byte, and clear only if the grid then differs
     /// from the grid the shell drew at. A shell that gets the SIGWINCHes of
@@ -5376,6 +5385,7 @@ pub fn resize(
         .reflow = opts.reflow and self.modes.get(.wraparound),
         .prompt_redraw = if (prompt_redraw_waits) .false else prompt_redraw,
         .pull_scrollback = self.flags.resize_pull_scrollback,
+        .anchor_frame_bottom = self.flags.resize_anchors_frame_bottom,
     });
 
     // Alternate screen, if it exists, doesn't reflow. The primary resize
@@ -6337,6 +6347,7 @@ pub fn fullReset(self: *Terminal) void {
         // This is configuration based on the pty rather than terminal
         // state, so a terminal reset must not change it.
         .resize_pull_scrollback = self.flags.resize_pull_scrollback,
+        .resize_anchors_frame_bottom = self.flags.resize_anchors_frame_bottom,
         .prompt_redraw_waits_for_shell = self.flags.prompt_redraw_waits_for_shell,
 
         .xt_checksum = self.default_xt_checksum,
@@ -20872,4 +20883,290 @@ test "Terminal: eraseDisplay complete at input prompt copied from alt screen scr
     t.eraseDisplay(.complete, false);
 
     try testing.expect(t.screens.active.pages.total_rows > t.screens.active.pages.rows);
+}
+
+/// A program that keeps one picture on the primary screen the way an inline
+/// renderer does: `lines` numbered rows, two status rows and the blank row
+/// its last line feed moves to. It parks the cursor three rows above the
+/// picture's end. After a resize it clears the visible rows and paints the
+/// last rows of the picture from the top-left corner, so it counts on every
+/// row above them being in scrollback.
+const TestFrameProgram = struct {
+    lines: usize,
+
+    fn total(self: TestFrameProgram) usize {
+        return self.lines + 3;
+    }
+
+    fn writeRow(self: TestFrameProgram, t: *Terminal, picture_row: usize) !void {
+        var buf: [32]u8 = undefined;
+        if (picture_row < self.lines) {
+            try t.printString(try std.fmt.bufPrint(&buf, "line {d}", .{picture_row + 1}));
+        } else if (picture_row == self.lines) {
+            try t.printString("status a");
+        } else if (picture_row == self.lines + 1) {
+            try t.printString("status b");
+        }
+    }
+
+    fn park(t: *Terminal) void {
+        t.cursorUp(3);
+        t.carriageReturn();
+    }
+
+    /// The first draw: every row in order, so the top rows scroll off.
+    fn draw(self: TestFrameProgram, t: *Terminal) !void {
+        for (0..self.total()) |i| {
+            if (i > 0) try t.printString("\n");
+            try self.writeRow(t, i);
+        }
+        park(t);
+    }
+
+    /// The answer to a resize.
+    fn repaint(self: TestFrameProgram, t: *Terminal) !void {
+        t.setCursorPos(1, 1);
+        for (0..t.rows) |_| {
+            t.eraseLine(.complete, false);
+            t.cursorDown(1);
+        }
+        t.setCursorPos(1, 1);
+        const count = @min(@as(usize, t.rows), self.total());
+        const first = self.total() - count;
+        for (0..count) |i| {
+            if (i > 0) try t.printString("\n");
+            try self.writeRow(t, first + i);
+        }
+        park(t);
+    }
+
+    /// Scrollback and screen hold each row of the picture once, in order.
+    fn expectWhole(self: TestFrameProgram, t: *Terminal) !void {
+        const alloc = testing.allocator;
+        var want: std.Io.Writer.Allocating = .init(alloc);
+        defer want.deinit();
+        for (0..self.lines) |i| try want.writer.print("line {d}\n", .{i + 1});
+        try want.writer.writeAll("status a\nstatus b");
+
+        const got = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(got);
+        try testing.expectEqualStrings(want.written(), got);
+    }
+};
+
+test "Terminal: fewer rows keep every row of a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 12 });
+    defer t.deinit(alloc);
+    t.flags.resize_anchors_frame_bottom = true;
+
+    const program: TestFrameProgram = .{ .lines = 40 };
+    try program.draw(&t);
+    try program.expectWhole(&t);
+
+    // One step.
+    try t.resize(alloc, .{ .cols = 20, .rows = 8 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+
+    // Single rows, as a divider drag sends them: the program answers some
+    // steps and misses others.
+    try t.resize(alloc, .{ .cols = 20, .rows = 7 });
+    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+    try t.resize(alloc, .{ .cols = 20, .rows = 5 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+}
+
+test "Terminal: more rows bring back the rows of a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 8 });
+    defer t.deinit(alloc);
+    t.flags.resize_anchors_frame_bottom = true;
+
+    const program: TestFrameProgram = .{ .lines = 40 };
+    try program.draw(&t);
+    try program.expectWhole(&t);
+
+    // One step.
+    try t.resize(alloc, .{ .cols = 20, .rows = 12 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+
+    // Single rows, some without an answer.
+    try t.resize(alloc, .{ .cols = 20, .rows = 13 });
+    try t.resize(alloc, .{ .cols = 20, .rows = 14 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+    try t.resize(alloc, .{ .cols = 20, .rows = 15 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+
+    // Down and up again.
+    try t.resize(alloc, .{ .cols = 20, .rows = 9 });
+    try program.repaint(&t);
+    try t.resize(alloc, .{ .cols = 20, .rows = 15 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+}
+
+test "Terminal: a frame drawn below the cursor that is shorter than the screen stays whole through a resize" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 20 });
+    defer t.deinit(alloc);
+    t.flags.resize_anchors_frame_bottom = true;
+
+    // Eight rows on a screen of twenty: twelve rows are free.
+    const program: TestFrameProgram = .{ .lines = 5 };
+    try program.draw(&t);
+    try program.expectWhole(&t);
+
+    // The free rows go first: nothing becomes history.
+    try t.resize(alloc, .{ .cols = 20, .rows = 10 });
+    try testing.expectEqual(t.screens.active.pages.rows, t.screens.active.pages.total_rows);
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+
+    // Fewer rows than the picture has: its first rows become history.
+    try t.resize(alloc, .{ .cols = 20, .rows = 6 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+
+    // More rows than the picture has: all of it comes back.
+    try t.resize(alloc, .{ .cols = 20, .rows = 14 });
+    try program.repaint(&t);
+    try program.expectWhole(&t);
+    try testing.expectEqual(t.screens.active.pages.rows, t.screens.active.pages.total_rows);
+}
+
+test "Terminal: without the option a resize loses or repeats rows of a frame drawn below the cursor" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    const program: TestFrameProgram = .{ .lines = 40 };
+
+    // Fewer rows: the picture's blank last row is trimmed, so one row less
+    // than the program counts on becomes history and its repaint drops it.
+    {
+        var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 12 });
+        defer t.deinit(alloc);
+        try program.draw(&t);
+        try t.resize(alloc, .{ .cols = 20, .rows = 8 });
+        try program.repaint(&t);
+
+        const got = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(got);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "line 34\n"));
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u8, got, "line 35\n"));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "line 36\n"));
+    }
+
+    // More rows: blank rows are added below, so the repaint shows rows that
+    // are still in scrollback.
+    {
+        var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 8 });
+        defer t.deinit(alloc);
+        try program.draw(&t);
+        try t.resize(alloc, .{ .cols = 20, .rows = 12 });
+        try program.repaint(&t);
+
+        const got = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(got);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "line 31\n"));
+        for ([_][]const u8{ "line 32\n", "line 33\n", "line 34\n", "line 35\n" }) |row| {
+            try testing.expectEqual(@as(usize, 2), std.mem.count(u8, got, row));
+        }
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "line 36\n"));
+    }
+}
+
+test "Terminal: more rows bring back only the rows of a frame drawn below the cursor, not the rows above its shell prompt" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+
+    // With the prompt mark of a shell (OSC 133), and without it.
+    for ([_]bool{ true, false }) |marked| {
+        var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 8 });
+        defer t.deinit(alloc);
+        t.flags.resize_anchors_frame_bottom = true;
+
+        // Six rows of older output, the prompt with the command, then the
+        // program's picture of 13 rows: taller than 8 rows, shorter than 20.
+        for (0..6) |i| {
+            var buf: [32]u8 = undefined;
+            try t.printString(try std.fmt.bufPrint(&buf, "old {d}\n", .{i + 1}));
+        }
+        // The marks come in a shell's order: the line feed of Enter while
+        // the content is still input, which marks the next row as part of
+        // the prompt, then the start of output on that row, which takes
+        // the mark off again.
+        if (marked) try t.semanticPrompt(.init(.fresh_line_new_prompt));
+        try t.printString("$ ");
+        if (marked) try t.semanticPrompt(.init(.end_prompt_start_input));
+        try t.printString("agent\n");
+        if (marked) try t.semanticPrompt(.init(.end_input_start_output));
+        const program: TestFrameProgram = .{ .lines = 10 };
+        try program.draw(&t);
+
+        // The picture fits now. The program clears the screen and paints
+        // all of it from the top-left corner.
+        try t.resize(alloc, .{ .cols = 20, .rows = 20 });
+        try program.repaint(&t);
+
+        const got = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(got);
+        if (marked) {
+            // Only the picture's five rows came back, so the repaint
+            // found them where it paints them. The older rows and the
+            // prompt are in scrollback, each row once.
+            var want: std.Io.Writer.Allocating = .init(alloc);
+            defer want.deinit();
+            for (0..6) |i| try want.writer.print("old {d}\n", .{i + 1});
+            try want.writer.writeAll("$ agent\n");
+            for (0..10) |i| try want.writer.print("line {d}\n", .{i + 1});
+            try want.writer.writeAll("status a\nstatus b");
+            try testing.expectEqualStrings(want.written(), got);
+        } else {
+            // No mark says where the picture starts: the older rows came
+            // back too and the repaint erased them. The picture is whole.
+            try program.expectWhole(&t);
+        }
+    }
+}
+
+test "Terminal: a shell prompt keeps its place through a resize with the frame option on" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+    var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 8 });
+    defer t.deinit(alloc);
+    t.flags.resize_anchors_frame_bottom = true;
+
+    // Twenty rows of output, a clear, then a prompt on the first row: the
+    // cursor is on the last row with text, so the option changes nothing.
+    for (0..20) |i| {
+        var buf: [32]u8 = undefined;
+        try t.printString(try std.fmt.bufPrint(&buf, "out {d}\n", .{i}));
+    }
+    t.setCursorPos(1, 1);
+    t.eraseDisplay(.complete, false);
+    try t.printString("> ");
+    const history = t.screens.active.pages.total_rows - t.screens.active.pages.rows;
+    try testing.expect(history > 0);
+
+    // Fewer rows trim the blank rows below the prompt.
+    try t.resize(alloc, .{ .cols = 20, .rows = 5 });
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(history, t.screens.active.pages.total_rows - t.screens.active.pages.rows);
+
+    // More rows add blank rows below it and pull nothing back.
+    try t.resize(alloc, .{ .cols = 20, .rows = 10 });
+    try testing.expectEqual(@as(usize, 0), t.screens.active.cursor.y);
+    try testing.expectEqual(history, t.screens.active.pages.total_rows - t.screens.active.pages.rows);
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expectEqualStrings("> ", str);
 }

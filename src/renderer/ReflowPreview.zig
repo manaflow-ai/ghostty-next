@@ -378,8 +378,11 @@ pub fn snapshot(alloc: Allocator, live: *const Terminal, need: usize) !Terminal 
     defer decoded.deinit(alloc);
     var copy = decoded.toOwned();
     errdefer copy.deinit(alloc);
-    // Not in GHOSTSNP v1; the reflow must pull history as the owner does.
+    // Not in GHOSTSNP v1; the reflow must pull history as the owner does,
+    // and keep the end of a frame drawn below the cursor at the bottom as
+    // the owner does.
     copy.flags.resize_pull_scrollback = live.flags.resize_pull_scrollback;
+    copy.flags.resize_anchors_frame_bottom = live.flags.resize_anchors_frame_bottom;
 
     // prependHistoryFrom copies whole source pages, newest first, and
     // stops at the first page over the line limit: the limit is the
@@ -477,6 +480,41 @@ test "reflow preview: a preview size per frame re-wraps the drawn rows and leave
         const live_now = try live.plainString(alloc);
         defer alloc.free(live_now);
         try testing.expectEqualStrings(live_before, live_now);
+    }
+}
+
+test "reflow preview: a row change keeps the end of a frame drawn below the cursor at the bottom, as the owner does" {
+    const alloc = testing.allocator;
+    var live = try Terminal.init(global.io(), alloc, .{ .cols = 10, .rows = 4 });
+    defer live.deinit(alloc);
+    live.flags.resize_anchors_frame_bottom = true;
+    // A picture of six rows and the blank row its last line feed moved to.
+    // The screen shows d, e, f and the blank row; a, b and c are history.
+    // The cursor waits on e, with f and the blank row below it.
+    try live.printString("a\nb\nc\nd\ne\nf\n");
+    live.cursorUp(2);
+
+    var mutex: std.Io.Mutex = .init;
+    var state: renderer.State = .{ .mutex = &mutex, .terminal = &live };
+    var preview: ReflowPreview = .{};
+    defer preview.deinit(alloc);
+
+    // More rows bring b and c back; fewer rows keep the blank row, so d
+    // leaves the screen. Without the flag on the copy the frames drew
+    // "d\ne\nf" at both sizes.
+    const Frame = struct { rows: u16, drawn: []const u8 };
+    const frames = [_]Frame{
+        .{ .rows = 6, .drawn = "b\nc\nd\ne\nf" },
+        .{ .rows = 3, .drawn = "e\nf" },
+    };
+    for (frames) |f| {
+        const fit: renderer.GridSize = .{ .columns = 10, .rows = f.rows };
+        const drawn = testFrame(&preview, alloc, &state, fit);
+        try testing.expect(drawn != &live);
+        try testing.expectEqual(f.rows, drawn.rows);
+        const rows = try testRows(alloc, drawn);
+        defer alloc.free(rows);
+        try testing.expectEqualStrings(f.drawn, rows);
     }
 }
 
