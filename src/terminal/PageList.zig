@@ -1317,6 +1317,11 @@ pub const Resize = struct {
     ///     clears the visible rows and paints a picture shorter than the
     ///     new row count from the top-left corner erases them; they are
     ///     gone from scrollback.
+    ///   * A prompt mark on a row of the picture itself (a program that
+    ///     marks its own input line, or one that draws its first row over
+    ///     the command line) ends the pull at that row, so the rows above
+    ///     it stay in scrollback and a repaint shows them twice, as
+    ///     without this option.
     ///   * The row count changes after the column count. A column change
     ///     in the same resize that adds blank rows below the text (lines
     ///     that unwrap) makes this rule see a picture that does not reach
@@ -23231,6 +23236,60 @@ test "PageList resize (no reflow) more rows pulls only the rows below the last p
     try testing.expectEqual(point.Point{ .screen = .{
         .x = 0,
         .y = 4,
+    } }, s.getCell(.{ .active = .{} }).?.screenPoint());
+}
+
+test "PageList resize (no reflow) more rows pulls only the rows below the last prompt row for a frame under the cursor on two pages" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 5, .rows = 6 });
+    defer s.deinit();
+
+    // Fill the first page and put three rows on a second one: the active
+    // area starts on the first page and the cursor row is on the second.
+    const first = s.pages.first.?;
+    const first_rows = first.page().capacity.rows;
+    try s.growRows(first_rows - first.rows() + 3);
+    const second = s.pages.last.?;
+    try testing.expect(first != second);
+    try testing.expectEqual(@as(usize, 3), second.rows());
+
+    // The cursor is on the second page's first row. One row of text and
+    // one blank row are below it.
+    {
+        const rac = second.page().getRowAndCell(0, 1);
+        rac.row.blank = false;
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = 'A' } },
+        };
+    }
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 3 } }).?);
+    defer s.untrackPin(p);
+    try testing.expect(p.node == second);
+
+    // A shell marked its prompt three rows above the active area, so two
+    // history rows are the frame's.
+    first.page().getRowAndCell(0, first_rows - 6).row.semantic_prompt = .prompt;
+
+    try s.resizeWithoutReflow(.{
+        .rows = 10,
+        .reflow = false,
+        .cursor = .{ .x = 0, .y = 3, .pin = p },
+        .anchor_frame_bottom = true,
+    });
+    try testing.expectEqual(@as(usize, 10), s.rows);
+
+    // Two rows came back and two blank rows were added below.
+    try testing.expectEqual(@as(usize, first_rows + 5), s.totalRows());
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 5,
+    } }, s.pointFromPin(.active, p.*).?);
+    try testing.expectEqual(point.Point{ .screen = .{
+        .x = 0,
+        .y = first_rows - 5,
     } }, s.getCell(.{ .active = .{} }).?.screenPoint());
 }
 

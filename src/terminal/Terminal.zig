@@ -21100,12 +21100,15 @@ test "Terminal: more rows bring back only the rows of a frame drawn below the cu
             var buf: [32]u8 = undefined;
             try t.printString(try std.fmt.bufPrint(&buf, "old {d}\n", .{i + 1}));
         }
+        // The marks come in a shell's order: the line feed of Enter while
+        // the content is still input, which marks the next row as part of
+        // the prompt, then the start of output on that row, which takes
+        // the mark off again.
         if (marked) try t.semanticPrompt(.init(.fresh_line_new_prompt));
         try t.printString("$ ");
         if (marked) try t.semanticPrompt(.init(.end_prompt_start_input));
-        try t.printString("agent");
+        try t.printString("agent\n");
         if (marked) try t.semanticPrompt(.init(.end_input_start_output));
-        try t.printString("\n");
         const program: TestFrameProgram = .{ .lines = 10 };
         try program.draw(&t);
 
