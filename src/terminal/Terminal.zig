@@ -21084,6 +21084,57 @@ test "Terminal: without the option a resize loses or repeats rows of a frame dra
     }
 }
 
+test "Terminal: more rows bring back only the rows of a frame drawn below the cursor, not the rows above its shell prompt" {
+    const alloc = testing.allocator;
+    const io_impl = testing.io;
+
+    // With the prompt mark of a shell (OSC 133), and without it.
+    for ([_]bool{ true, false }) |marked| {
+        var t = try init(io_impl, alloc, .{ .cols = 20, .rows = 8 });
+        defer t.deinit(alloc);
+        t.flags.resize_anchors_frame_bottom = true;
+
+        // Six rows of older output, the prompt with the command, then the
+        // program's picture of 13 rows: taller than 8 rows, shorter than 20.
+        for (0..6) |i| {
+            var buf: [32]u8 = undefined;
+            try t.printString(try std.fmt.bufPrint(&buf, "old {d}\n", .{i + 1}));
+        }
+        if (marked) try t.semanticPrompt(.init(.fresh_line_new_prompt));
+        try t.printString("$ ");
+        if (marked) try t.semanticPrompt(.init(.end_prompt_start_input));
+        try t.printString("agent");
+        if (marked) try t.semanticPrompt(.init(.end_input_start_output));
+        try t.printString("\n");
+        const program: TestFrameProgram = .{ .lines = 10 };
+        try program.draw(&t);
+
+        // The picture fits now. The program clears the screen and paints
+        // all of it from the top-left corner.
+        try t.resize(alloc, .{ .cols = 20, .rows = 20 });
+        try program.repaint(&t);
+
+        const got = try t.screens.active.dumpStringAlloc(alloc, .{ .screen = .{} });
+        defer alloc.free(got);
+        if (marked) {
+            // Only the picture's five rows came back, so the repaint
+            // found them where it paints them. The older rows and the
+            // prompt are in scrollback, each row once.
+            var want: std.Io.Writer.Allocating = .init(alloc);
+            defer want.deinit();
+            for (0..6) |i| try want.writer.print("old {d}\n", .{i + 1});
+            try want.writer.writeAll("$ agent\n");
+            for (0..10) |i| try want.writer.print("line {d}\n", .{i + 1});
+            try want.writer.writeAll("status a\nstatus b");
+            try testing.expectEqualStrings(want.written(), got);
+        } else {
+            // No mark says where the picture starts: the older rows came
+            // back too and the repaint erased them. The picture is whole.
+            try program.expectWhole(&t);
+        }
+    }
+}
+
 test "Terminal: a shell prompt keeps its place through a resize with the frame option on" {
     const alloc = testing.allocator;
     const io_impl = testing.io;

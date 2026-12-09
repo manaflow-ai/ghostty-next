@@ -1296,7 +1296,12 @@ pub const Resize = struct {
     ///     picture fills the active area, so rows are pulled out of
     ///     scrollback as if the cursor were on the last row. Without
     ///     this, blank rows are added below and the program's repaint
-    ///     shows rows that are also still in scrollback.
+    ///     shows rows that are also still in scrollback. Only rows the
+    ///     running command drew come back: the pull stops below the last
+    ///     row a shell marked as its prompt (OSC 133), and blank rows
+    ///     fill the rest. A program that then clears the screen and
+    ///     paints a picture shorter than the new row count from the top
+    ///     so finds its own rows there and erases nothing older.
     ///
     /// `pull_scrollback` being false still wins for more rows. This
     /// requires `cursor`.
@@ -1306,13 +1311,12 @@ pub const Resize = struct {
     ///   * A row counts as blank when it has no text. A row that has only
     ///     a background color or another style is blank here, as it is
     ///     for the trim of trailing rows.
-    ///   * More rows with at most one blank row below the text also pull
-    ///     rows that are older than the picture (a picture that is as
-    ///     tall as the active area and started below older output). A
-    ///     program that then clears the visible rows and repaints from
-    ///     the top-left corner erases the pulled rows; they are gone from
-    ///     scrollback. The same rule for both directions keeps a shrink
-    ///     and the grow that undoes it exact, which is the common case.
+    ///   * With no prompt mark above the picture (a shell without OSC
+    ///     133, or older output of the same command), more rows also pull
+    ///     rows that are older than the picture. A program that then
+    ///     clears the visible rows and paints a picture shorter than the
+    ///     new row count from the top-left corner erases them; they are
+    ///     gone from scrollback.
     ///   * The row count changes after the column count. A column change
     ///     in the same resize that adds blank rows below the text (lines
     ///     that unwrap) makes this rule see a picture that does not reach
@@ -3152,25 +3156,30 @@ fn resizeWithoutReflow(self: *PageList, opts: Resize) Allocator.Error!void {
                 //
                 // If we're not allowed to pull scrollback at all then we
                 // always do this regardless of the cursor.
-                const pull = pull: {
-                    if (!opts.pull_scrollback) break :pull false;
-                    const cursor = opts.cursor orelse break :pull true;
-                    if (cursor.y >= self.rows - 1) break :pull true;
+                const delta: usize = rows - self.rows;
+
+                // The most rows to pull out of scrollback; the rest of
+                // the new rows are blank rows below.
+                const pull: usize = pull: {
+                    if (!opts.pull_scrollback) break :pull 0;
+                    const cursor = opts.cursor orelse break :pull delta;
+                    if (cursor.y >= self.rows - 1) break :pull delta;
 
                     // A frame the program drew below its cursor that
                     // reaches the bottom fills the active area, so it is
-                    // treated like a cursor on the last row (see
+                    // treated like a cursor on the last row, but only
+                    // for the rows the running command drew (see
                     // Resize.anchor_frame_bottom).
-                    if (!opts.anchor_frame_bottom) break :pull false;
+                    if (!opts.anchor_frame_bottom) break :pull 0;
                     const blank = self.frameBlankRowsBelow(cursor) orelse
-                        break :pull false;
-                    break :pull blank <= 1;
+                        break :pull 0;
+                    if (blank > 1) break :pull 0;
+                    break :pull self.frameRowsInHistory(cursor, delta);
                 };
-                if (!pull) {
+                if (pull == 0) {
                     // We just grow our rows and we're done. Cursor does
                     // NOT change for this since we're not pulling down
                     // scrollback.
-                    const delta = rows - self.rows;
                     self.rows = rows;
                     for (0..delta) |_| _ = try self.grow();
                     break :gt;
@@ -3180,6 +3189,10 @@ fn resizeWithoutReflow(self: *PageList, opts: Resize) Allocator.Error!void {
                 // grow() doesn't prune pages that we need for the active
                 // area.
                 self.rows = rows;
+
+                // A frame that is shorter than the new row count gets
+                // only its own rows back; blank rows fill the rest.
+                for (pull..delta) |_| _ = try self.grow();
 
                 // Cursor is at the bottom or we don't care about cursors.
                 // In this case, if we have enough rows in our pages, we
@@ -3509,6 +3522,41 @@ fn frameBlankRowsBelow(
     }
 
     return null;
+}
+
+/// The number of rows above the active area, at most `max`, that the
+/// running command drew: the rows of scrollback next to the active area,
+/// up to and not including the last row a shell marked as its prompt (OSC
+/// 133). They are the rows a frame under the cursor may get back when the
+/// row count grows (see Resize.anchor_frame_bottom). A prompt row in the
+/// active area at or above the cursor row means none: the frame started on
+/// the screen. With no prompt row the answer is `max`, or the scrollback
+/// the list has.
+fn frameRowsInHistory(
+    self: *PageList,
+    cursor: Resize.Cursor,
+    max: usize,
+) usize {
+    const start: Pin = if (cursor.pin) |p|
+        p.*
+    else
+        self.pin(.{ .active = .{ .x = 0, .y = cursor.y } }) orelse return max;
+    const top = self.getTopLeft(.active);
+
+    var count: usize = 0;
+    var history = false;
+    var it = start.rowIterator(.left_up, null);
+    while (it.next()) |row_pin| {
+        if (row_pin.rowAndCell().row.semantic_prompt != .none) return count;
+        if (history) {
+            count += 1;
+            if (count >= max) return max;
+        } else if (row_pin.node == top.node and row_pin.y == top.y) {
+            history = true;
+        }
+    }
+
+    return count;
 }
 
 /// Trims up to max trailing blank rows from the pagelist and returns the
@@ -23149,6 +23197,71 @@ test "PageList resize (no reflow) more rows pulls scrollback for a frame under t
             .y = 2,
         } }, s.getCell(.{ .active = .{} }).?.screenPoint());
     }
+}
+
+test "PageList resize (no reflow) more rows pulls only the rows below the last prompt row for a frame under the cursor" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // 6 active rows and 6 rows of history, one blank row below the frame.
+    // A shell marked screen row 3 as its prompt: the command that draws
+    // the frame started on screen row 4, so rows 4 and 5 of the history
+    // are the frame's and rows 0 to 3 are older.
+    var s = try testFrameBottomInit(alloc, 6, 6, 1);
+    defer s.deinit();
+    s.pages.first.?.page().getRowAndCell(0, 3).row.semantic_prompt = .prompt;
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 2 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resizeWithoutReflow(.{
+        .rows = 12,
+        .reflow = false,
+        .cursor = .{ .x = 0, .y = 2, .pin = p },
+        .anchor_frame_bottom = true,
+    });
+    try testing.expectEqual(@as(usize, 12), s.rows);
+
+    // Two rows came back and four blank rows were added below: the prompt
+    // row and the rows above it stay in history.
+    try testing.expectEqual(@as(usize, 16), s.totalRows());
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 4,
+    } }, s.pointFromPin(.active, p.*).?);
+    try testing.expectEqual(point.Point{ .screen = .{
+        .x = 0,
+        .y = 4,
+    } }, s.getCell(.{ .active = .{} }).?.screenPoint());
+}
+
+test "PageList resize (no reflow) more rows pulls nothing for a frame under the cursor that started on the screen" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // The prompt row is the first active row: the whole frame is on the
+    // screen, below older output, so every history row is older.
+    var s = try testFrameBottomInit(alloc, 6, 4, 1);
+    defer s.deinit();
+    s.pages.first.?.page().getRowAndCell(0, 4).row.semantic_prompt = .prompt;
+    const p = try s.trackPin(s.pin(.{ .active = .{ .x = 0, .y = 2 } }).?);
+    defer s.untrackPin(p);
+
+    try s.resizeWithoutReflow(.{
+        .rows = 8,
+        .reflow = false,
+        .cursor = .{ .x = 0, .y = 2, .pin = p },
+        .anchor_frame_bottom = true,
+    });
+    try testing.expectEqual(@as(usize, 8), s.rows);
+    try testing.expectEqual(@as(usize, 12), s.totalRows());
+    try testing.expectEqual(point.Point{ .active = .{
+        .x = 0,
+        .y = 2,
+    } }, s.pointFromPin(.active, p.*).?);
+    try testing.expectEqual(point.Point{ .screen = .{
+        .x = 0,
+        .y = 4,
+    } }, s.getCell(.{ .active = .{} }).?.screenPoint());
 }
 
 test "PageList resize (no reflow) more rows adds blank rows below a frame under the cursor that does not reach the bottom" {

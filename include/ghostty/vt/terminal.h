@@ -2825,12 +2825,17 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * the last row. Without this, each such resize either drops one row of
    * the picture or leaves rows both on screen and in scrollback.
    *
+   * With more rows, only rows the running command drew come back: the
+   * pull stops below the last row a shell marked as its prompt (OSC 133)
+   * and blank rows fill the rest, so a program that then clears the
+   * screen and paints a shorter picture from the top erases nothing
+   * older. With no prompt mark above the picture, older rows come back
+   * too and such a repaint drops them from scrollback.
+   *
    * A row counts as blank when it has no text; a row with only a
-   * background color is blank. With more rows, a picture that is as tall
-   * as the screen and started below older output gets those older rows
-   * pulled above it; a program that then clears the visible rows drops
-   * them from scrollback. A shell prompt (no text below the cursor row)
-   * and a picture shorter than the screen keep the rules they had.
+   * background color is blank. A shell prompt (no text below the cursor
+   * row) and a picture that does not reach the bottom keep the rules
+   * they had.
    *
    * Defaults to false. A full reset keeps the value.
    * GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK set to false still keeps
