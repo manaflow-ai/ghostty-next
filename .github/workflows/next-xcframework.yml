@@ -186,6 +186,10 @@ jobs:
             -Dtest-filter="OSC 7501" \
             -Dtest-filter="program_status effect callback" \
             -Dtest-filter="set program_status callback" \
+            -Dtest-filter="frame under the cursor" \
+            -Dtest-filter="frame drawn below the cursor" \
+            -Dtest-filter="with the frame option on" \
+            -Dtest-filter="set resize anchors frame bottom" \
             --summary all
 
       - name: Build and package

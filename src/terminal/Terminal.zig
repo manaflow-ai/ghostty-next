@@ -20898,13 +20898,13 @@ const TestFrameProgram = struct {
         return self.lines + 3;
     }
 
-    fn writeRow(self: TestFrameProgram, t: *Terminal, index: usize) !void {
+    fn writeRow(self: TestFrameProgram, t: *Terminal, picture_row: usize) !void {
         var buf: [32]u8 = undefined;
-        if (index < self.lines) {
-            try t.printString(try std.fmt.bufPrint(&buf, "line {d}", .{index + 1}));
-        } else if (index == self.lines) {
+        if (picture_row < self.lines) {
+            try t.printString(try std.fmt.bufPrint(&buf, "line {d}", .{picture_row + 1}));
+        } else if (picture_row == self.lines) {
             try t.printString("status a");
-        } else if (index == self.lines + 1) {
+        } else if (picture_row == self.lines + 1) {
             try t.printString("status b");
         }
     }

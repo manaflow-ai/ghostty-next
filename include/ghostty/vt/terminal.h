@@ -2825,6 +2825,13 @@ typedef enum GHOSTTY_ENUM_TYPED {
    * the last row. Without this, each such resize either drops one row of
    * the picture or leaves rows both on screen and in scrollback.
    *
+   * A row counts as blank when it has no text; a row with only a
+   * background color is blank. With more rows, a picture that is as tall
+   * as the screen and started below older output gets those older rows
+   * pulled above it; a program that then clears the visible rows drops
+   * them from scrollback. A shell prompt (no text below the cursor row)
+   * and a picture shorter than the screen keep the rules they had.
+   *
    * Defaults to false. A full reset keeps the value.
    * GHOSTTY_TERMINAL_OPT_RESIZE_PULL_SCROLLBACK set to false still keeps
    * rows in scrollback. A NULL value pointer sets false.

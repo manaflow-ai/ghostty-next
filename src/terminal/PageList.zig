@@ -1300,6 +1300,23 @@ pub const Resize = struct {
     ///
     /// `pull_scrollback` being false still wins for more rows. This
     /// requires `cursor`.
+    ///
+    /// Limits, by design:
+    ///
+    ///   * A row counts as blank when it has no text. A row that has only
+    ///     a background color or another style is blank here, as it is
+    ///     for the trim of trailing rows.
+    ///   * More rows with at most one blank row below the text also pull
+    ///     rows that are older than the picture (a picture that is as
+    ///     tall as the active area and started below older output). A
+    ///     program that then clears the visible rows and repaints from
+    ///     the top-left corner erases the pulled rows; they are gone from
+    ///     scrollback. The same rule for both directions keeps a shrink
+    ///     and the grow that undoes it exact, which is the common case.
+    ///   * The row count changes after the column count. A column change
+    ///     in the same resize that adds blank rows below the text (lines
+    ///     that unwrap) makes this rule see a picture that does not reach
+    ///     the bottom, so those rows are not pulled.
     anchor_frame_bottom: bool = false,
 
     /// Rows to reflow as blank rows, because the caller is about to clear
