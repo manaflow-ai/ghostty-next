@@ -811,6 +811,26 @@ typedef struct {
   uint64_t renderer_compression_timer_fires;
   uint64_t io_wakeups;
   uint64_t io_timer_fires;
+  // Frame updates skipped because frames were held: by the program's
+  // synchronized output (mode 2026), or by a snapshot restore between its
+  // halves. Frame updates drawn although synchronized output held frames,
+  // because the viewport was wholly in scrollback (those rows are stable).
+  uint64_t held_sync_skips;
+  uint64_t held_hold_frames_skips;
+  uint64_t held_history_renders;
+  // A person's viewport moves (wheel, keys, scroller) made while frames
+  // were held.
+  uint64_t held_scrolls;
+  // Holds the renderer saw, their total and longest duration (ns).
+  uint64_t holds;
+  uint64_t hold_total_ns;
+  uint64_t hold_longest_ns;
+  // Frames the renderer thread submitted, the intervals between them
+  // recorded so far (ghostty_surface_present_intervals), and the longest
+  // interval (microseconds).
+  uint64_t presents;
+  uint64_t present_intervals_written;
+  uint64_t present_interval_max_us;
 } ghostty_surface_render_counters_s;
 
 // Config types
@@ -1802,6 +1822,21 @@ GHOSTTY_API void ghostty_surface_set_color_transition(
 // (diagnostics).
 GHOSTTY_API ghostty_surface_render_counters_s ghostty_surface_render_counters(
     ghostty_surface_t);
+// Whether a viewport wholly in scrollback draws while the program holds
+// frames (synchronized output, mode 2026). On by default; off is for a
+// measurement's A/B. Any thread.
+GHOSTTY_API void ghostty_surface_set_held_history_render(ghostty_surface_t, bool);
+// The intervals between the frames the renderer thread submitted, in
+// microseconds, oldest first, from the reader's cursor `*since` (how many it
+// has read; start at present_intervals_written or 0): at most `cap`, and
+// `*since` moves past them. The renderer keeps the newest 512; ones it
+// overwrote before they were read are skipped and added to `*skipped`
+// (nullable). Returns how many it wrote to `out`. Any thread (diagnostics).
+GHOSTTY_API size_t ghostty_surface_present_intervals(ghostty_surface_t,
+                                                     uint64_t* since,
+                                                     uint32_t* GHOSTTY_NULLABLE out,
+                                                     size_t cap,
+                                                     uint64_t* GHOSTTY_NULLABLE skipped);
 GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_surface_t,
                                                                          ghostty_input_mods_e);
 GHOSTTY_API bool ghostty_surface_key(ghostty_surface_t, ghostty_input_key_s);

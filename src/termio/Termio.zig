@@ -2077,6 +2077,9 @@ pub fn scrollViewportLocked(
 ) void {
     // The person's own move wins over a place kept for them.
     self.viewport_keep = null;
+    // Counted before a restore below holds frames: what it measures is a
+    // scroll the program's own hold kept off the screen (`held_scrolls`).
+    self.renderer_state.noteUserScroll();
     if (self.local_restore_scroll) |*pending| {
         pending.add(scroll);
         // Between a local history restore's swaps the live terminal is the

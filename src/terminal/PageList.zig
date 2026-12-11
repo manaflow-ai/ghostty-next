@@ -6858,6 +6858,19 @@ fn pinIsActive(self: *const PageList, p: Pin) bool {
     return false;
 }
 
+/// Whether the viewport shows any row of the active area. False only when
+/// the whole viewport is in scrollback, above the active area (its rows
+/// are stable: a renderer may draw them while a program holds frames,
+/// `renderer.State.heldViewportRenderable`).
+pub fn viewportOverlapsActive(self: *const PageList) bool {
+    switch (self.viewport) {
+        .active => return true,
+        .top, .pin => {},
+    }
+    const br = self.getBottomRight(.viewport) orelse return true;
+    return self.pinIsActive(br);
+}
+
 /// Returns true if the pin is at the top of the scrollback area.
 fn pinIsTop(self: *const PageList, p: Pin) bool {
     return p.y == 0 and p.node == self.pages.first.?;
@@ -11266,6 +11279,30 @@ test "PageList scroll with max_size 0 no history" {
     s.scroll(.{ .top = {} });
     const pt_after = s.getCell(.{ .viewport = .{} }).?.screenPoint();
     try testing.expectEqual(pt_before, pt_after);
+}
+
+test "PageList viewportOverlapsActive" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    var s = try init(alloc, .{ .cols = 80, .rows = 24 });
+    defer s.deinit();
+    try s.growRows(30);
+
+    // At the bottom: the viewport is the active area.
+    try testing.expect(s.viewportOverlapsActive());
+
+    // One row above the active area: still shows 23 active rows.
+    s.scroll(.{ .delta_row = -1 });
+    try testing.expect(s.viewportOverlapsActive());
+
+    // Exactly the rows above the active area: none of them active.
+    s.scroll(.{ .delta_row = -23 });
+    try testing.expect(!s.viewportOverlapsActive());
+
+    // The top of history: wholly in history (30 rows > 24).
+    s.scroll(.{ .top = {} });
+    try testing.expect(!s.viewportOverlapsActive());
 }
 
 test "PageList scroll top" {
