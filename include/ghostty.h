@@ -1822,6 +1822,10 @@ GHOSTTY_API void ghostty_surface_set_color_transition(
 // (diagnostics).
 GHOSTTY_API ghostty_surface_render_counters_s ghostty_surface_render_counters(
     ghostty_surface_t);
+// Whether a viewport wholly in scrollback draws while the program holds
+// frames (synchronized output, mode 2026). On by default; off is for a
+// measurement's A/B. Any thread.
+GHOSTTY_API void ghostty_surface_set_held_history_render(ghostty_surface_t, bool);
 // The intervals between the frames the renderer thread submitted, in
 // microseconds, oldest first, from the reader's cursor `*since` (how many it
 // has read; start at present_intervals_written or 0): at most `cap`, and

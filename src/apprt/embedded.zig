@@ -2412,6 +2412,12 @@ pub const CAPI = struct {
         };
     }
 
+    /// Whether a scrolled-back viewport draws through a program's hold. See ghostty.h.
+    export fn ghostty_surface_set_held_history_render(surface: *Surface, on: bool) void {
+        surface.core_surface.renderer_state.held_history_render.store(on, .monotonic);
+        surface.core_surface.renderer_thread.wakeup.notify() catch {};
+    }
+
     /// The renderer's frame intervals from a reader's cursor. See ghostty.h.
     export fn ghostty_surface_present_intervals(
         surface: *Surface,

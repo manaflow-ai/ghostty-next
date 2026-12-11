@@ -58,6 +58,11 @@ output_wakes_skipped: std.atomic.Value(u64) = .init(0),
 /// its update (cmux: terminal scroll stutters under load).
 held_scrolls: std.atomic.Value(u64) = .init(0),
 
+/// Whether a viewport wholly in scrollback draws through a program's hold
+/// (`heldViewportRenderable`). On by default; an embedder's measurement
+/// turns it off for an A/B (`ghostty_surface_set_held_history_render`).
+held_history_render: std.atomic.Value(bool) = .init(true),
+
 /// Bumped by every config change that sets the terminal's colors
 /// (`Termio.changeConfig`): the renderer blends that change with
 /// `color_transition` (`ColorBlend`). Protected by `mutex`.
@@ -327,6 +332,7 @@ pub fn hold(self: *const State) Hold {
 pub fn heldViewportRenderable(self: *const State) bool {
     if (self.hold_frames) return false;
     if (!self.terminal.modes.get(.synchronized_output)) return true;
+    if (!self.held_history_render.load(.monotonic)) return false;
     return !self.terminal.screens.active.pages.viewportOverlapsActive();
 }
 
@@ -377,6 +383,11 @@ test "heldViewportRenderable: synchronized output, viewport in history renders" 
         try testing.expectEqualStrings(before, during);
         try testing.expect(state.heldViewportRenderable());
     }
+
+    // The A/B switch off: the scrolled-back viewport holds too.
+    state.held_history_render.store(false, .monotonic);
+    try testing.expect(!state.heldViewportRenderable());
+    state.held_history_render.store(true, .monotonic);
 
     // A viewport that still shows one active row keeps holding.
     t.scrollViewport(.{ .bottom = {} });
