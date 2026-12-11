@@ -349,7 +349,7 @@ test "heldViewportRenderable: synchronized output, viewport in history renders" 
     defer t.deinit(alloc);
     for (0..50) |i| {
         var buf: [16]u8 = undefined;
-        try t.printString(try std.fmt.bufPrint(&buf, "line {d}\r\n", .{i}));
+        try t.printString(try std.fmt.bufPrint(&buf, "line {d}\n", .{i}));
     }
     var mutex: std.Io.Mutex = .init;
     var state: State = .{ .mutex = &mutex, .terminal = &t };
@@ -376,8 +376,14 @@ test "heldViewportRenderable: synchronized output, viewport in history renders" 
     {
         const before = try t.plainString(alloc);
         defer alloc.free(before);
-        try t.printString("\x1b[H\x1b[2Jhalf");
-        try t.printString("drawn\r\nmore\r\n");
+        // What a program's update does to the active area: home, clear,
+        // print part of a frame, scroll the screen (rows enter history
+        // below the viewport's rows), clear it into scrollback.
+        t.setCursorPos(1, 1);
+        t.eraseDisplay(.complete, false);
+        try t.printString("half drawn\nmore\n\n\n\n\n");
+        t.eraseDisplay(.scroll_complete, false);
+        try t.printString("next");
         const during = try t.plainString(alloc);
         defer alloc.free(during);
         try testing.expectEqualStrings(before, during);
@@ -407,7 +413,7 @@ test "heldViewportRenderable: no scrollback, top viewport overlaps active" {
     const alloc = testing.allocator;
     var t = try terminalpkg.Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 5 });
     defer t.deinit(alloc);
-    try t.printString("a\r\nb");
+    try t.printString("a\nb");
     var mutex: std.Io.Mutex = .init;
     var state: State = .{ .mutex = &mutex, .terminal = &t };
     t.modes.set(.synchronized_output, true);
