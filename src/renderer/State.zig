@@ -50,6 +50,14 @@ scroll_plain: std.atomic.Value(bool) = .init(true),
 /// Output chunks that did not wake the renderer (`output_wakes` false).
 output_wakes_skipped: std.atomic.Value(u64) = .init(0),
 
+/// A person's viewport moves (`Termio.scrollViewportLocked`: the wheel, a
+/// scroll handed to the termio thread, keys, the scroller) applied while
+/// frames were held (`renderable` false). Before frames could draw a
+/// scrolled-back viewport through a hold (`heldViewportRenderable`), each
+/// of these was a scroll the screen did not show until the program ended
+/// its update (cmux: terminal scroll stutters under load).
+held_scrolls: std.atomic.Value(u64) = .init(0),
+
 /// Bumped by every config change that sets the terminal's colors
 /// (`Termio.changeConfig`): the renderer blends that change with
 /// `color_transition` (`ColorBlend`). Protected by `mutex`.
@@ -290,4 +298,108 @@ test "preedit range shifts left at right edge" {
 /// Caller must hold `mutex`.
 pub fn renderable(self: *const State) bool {
     return !self.hold_frames and !self.terminal.modes.get(.synchronized_output);
+}
+
+/// What holds frames now, if anything. Caller must hold `mutex`.
+pub const Hold = enum { none, synchronized_output, hold_frames };
+pub fn hold(self: *const State) Hold {
+    if (self.hold_frames) return .hold_frames;
+    if (self.terminal.modes.get(.synchronized_output)) return .synchronized_output;
+    return .none;
+}
+
+/// Whether a frame may be drawn now although frames are held: only
+/// synchronized output holds them (never `hold_frames`, a snapshot
+/// restore's two halves) and the viewport is wholly in scrollback, above
+/// the active area.
+///
+/// Synchronized output (mode 2026) lets a program change the active area
+/// in steps that must not be shown apart. Scrollback rows are never
+/// written in place: a row reaches history whole, when it scrolls off the
+/// active area, and nothing a program sends edits it there (an erase of
+/// history (CSI 3J) removes rows, and the viewport then follows the active
+/// area, `PageList.fixupViewport`). So a viewport above the active area
+/// shows no row of the update in progress, and a person scrolling through
+/// history sees every move at once instead of only when the program ends
+/// its update, at most `sync_reset_ms` later. A viewport that shows any
+/// active row keeps holding: those rows may be half drawn.
+/// Caller must hold `mutex`.
+pub fn heldViewportRenderable(self: *const State) bool {
+    if (self.hold_frames) return false;
+    if (!self.terminal.modes.get(.synchronized_output)) return true;
+    return !self.terminal.screens.active.pages.viewportOverlapsActive();
+}
+
+/// Count a person's viewport move made while frames are held
+/// (`held_scrolls`). Caller must hold `mutex`.
+pub fn noteUserScroll(self: *State) void {
+    if (!self.renderable()) _ = self.held_scrolls.fetchAdd(1, .monotonic);
+}
+
+test "heldViewportRenderable: synchronized output, viewport in history renders" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try terminalpkg.Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 5, .max_scrollback_bytes = null });
+    defer t.deinit(alloc);
+    for (0..50) |i| {
+        var buf: [16]u8 = undefined;
+        try t.printString(try std.fmt.bufPrint(&buf, "line {d}\r\n", .{i}));
+    }
+    var mutex: std.Io.Mutex = .init;
+    var state: State = .{ .mutex = &mutex, .terminal = &t };
+
+    // Not held: renderable either way.
+    try testing.expect(state.renderable());
+    try testing.expect(state.heldViewportRenderable());
+
+    // Held by the program, viewport at the bottom: stays held.
+    t.modes.set(.synchronized_output, true);
+    try testing.expectEqual(Hold.synchronized_output, state.hold());
+    try testing.expect(!state.renderable());
+    try testing.expect(!state.heldViewportRenderable());
+
+    // A person scrolls wholly into history while held: that renders.
+    t.scrollViewport(.{ .delta = -20 });
+    state.noteUserScroll();
+    try testing.expectEqual(@as(u64, 1), state.held_scrolls.load(.monotonic));
+    try testing.expect(!state.renderable());
+    try testing.expect(state.heldViewportRenderable());
+
+    // Tear-free: the update in progress draws (and scrolls) the active
+    // area; the rows a held frame of this viewport shows do not change.
+    {
+        const before = try t.plainString(alloc);
+        defer alloc.free(before);
+        try t.printString("\x1b[H\x1b[2Jhalf");
+        try t.printString("drawn\r\nmore\r\n");
+        const during = try t.plainString(alloc);
+        defer alloc.free(during);
+        try testing.expectEqualStrings(before, during);
+        try testing.expect(state.heldViewportRenderable());
+    }
+
+    // A viewport that still shows one active row keeps holding.
+    t.scrollViewport(.{ .bottom = {} });
+    t.scrollViewport(.{ .delta = -4 });
+    try testing.expect(!state.heldViewportRenderable());
+    t.scrollViewport(.{ .delta = -1 });
+    try testing.expect(state.heldViewportRenderable());
+
+    // hold_frames (a restore between its halves) always holds.
+    state.hold_frames = true;
+    try testing.expectEqual(Hold.hold_frames, state.hold());
+    try testing.expect(!state.heldViewportRenderable());
+}
+
+test "heldViewportRenderable: no scrollback, top viewport overlaps active" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var t = try terminalpkg.Terminal.init(testing.io, alloc, .{ .cols = 10, .rows = 5 });
+    defer t.deinit(alloc);
+    try t.printString("a\r\nb");
+    var mutex: std.Io.Mutex = .init;
+    var state: State = .{ .mutex = &mutex, .terminal = &t };
+    t.modes.set(.synchronized_output, true);
+    t.scrollViewport(.{ .top = {} });
+    try testing.expect(!state.heldViewportRenderable());
 }

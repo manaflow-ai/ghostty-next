@@ -56,7 +56,90 @@ pub const RenderCounters = struct {
     cursor_timer_fires: std.atomic.Value(u64) = .init(0),
     animation_timer_fires: std.atomic.Value(u64) = .init(0),
     compression_timer_fires: std.atomic.Value(u64) = .init(0),
+    /// Frame updates skipped because frames were held, by what held them:
+    /// the program's synchronized output (mode 2026) or `hold_frames` (a
+    /// snapshot restore between its halves).
+    held_sync_skips: std.atomic.Value(u64) = .init(0),
+    held_hold_frames_skips: std.atomic.Value(u64) = .init(0),
+    /// Frame updates drawn although synchronized output held frames: the
+    /// viewport was wholly in scrollback (`State.heldViewportRenderable`).
+    held_history_renders: std.atomic.Value(u64) = .init(0),
+    /// Holds the renderer saw (from its first held update to its first
+    /// renderable one), their total and their longest, in nanoseconds.
+    holds: std.atomic.Value(u64) = .init(0),
+    hold_total_ns: std.atomic.Value(u64) = .init(0),
+    hold_longest_ns: std.atomic.Value(u64) = .init(0),
+    /// Frames the renderer thread submitted to the GPU, and the time
+    /// between consecutive ones (`present_intervals`).
+    presents: std.atomic.Value(u64) = .init(0),
+    present_interval_max_us: std.atomic.Value(u64) = .init(0),
+    present_intervals: PresentIntervals = .{},
 };
+
+/// The newest intervals between the frames a renderer submitted, in
+/// microseconds, measured on the renderer thread when it begins a frame
+/// (`drawFrameLocked`), so a stall anywhere between output, the terminal
+/// lock and the GPU shows here, never on the main thread's display link.
+/// One writer (the renderer thread); any thread reads (`copyNewest`).
+pub const PresentIntervals = struct {
+    pub const capacity = 512;
+    ring: [capacity]std.atomic.Value(u32) = @splat(.init(0)),
+    /// Intervals written since the surface started; the next slot is
+    /// `written % capacity`.
+    written: std.atomic.Value(u64) = .init(0),
+    /// The last frame's time (renderer thread only).
+    last: ?std.Io.Timestamp = null,
+
+    /// Record a frame begun at `now`. Renderer thread.
+    pub fn record(self: *PresentIntervals, counters: *RenderCounters, now: std.Io.Timestamp) void {
+        _ = counters.presents.fetchAdd(1, .monotonic);
+        const last = self.last;
+        self.last = now;
+        const prev = last orelse return;
+        const ns = prev.durationTo(now).nanoseconds;
+        if (ns <= 0) return;
+        const us: u32 = @intCast(@min(@divTrunc(ns, std.time.ns_per_us), std.math.maxInt(u32)));
+        const n = self.written.load(.monotonic);
+        self.ring[n % capacity].store(us, .monotonic);
+        self.written.store(n + 1, .release);
+        _ = counters.present_interval_max_us.fetchMax(us, .monotonic);
+    }
+
+    /// Copy the newest intervals written after the first `since` of them,
+    /// oldest first, into `out`: returns how many. Any thread; a slot the
+    /// renderer overwrites during the copy may read as its newer value.
+    pub fn copyNewest(self: *const PresentIntervals, since: u64, out: []u32) usize {
+        const n = self.written.load(.acquire);
+        if (n <= since) return 0;
+        const avail: u64 = @min(n - since, capacity, out.len);
+        const start = n - avail;
+        for (0..@intCast(avail)) |i| {
+            out[i] = self.ring[(start + i) % capacity].load(.monotonic);
+        }
+        return @intCast(avail);
+    }
+};
+
+test "PresentIntervals keeps the newest intervals" {
+    const testing = std.testing;
+    var c: RenderCounters = .{};
+    const p = &c.present_intervals;
+    var t: i96 = 0;
+    for (0..PresentIntervals.capacity + 10) |i| {
+        t += @as(i96, @intCast(i + 1)) * std.time.ns_per_us;
+        p.record(&c, .{ .nanoseconds = t });
+    }
+    try testing.expectEqual(@as(u64, PresentIntervals.capacity + 10), c.presents.load(.monotonic));
+    try testing.expectEqual(@as(u64, PresentIntervals.capacity + 9), p.written.load(.monotonic));
+    var out: [4]u32 = undefined;
+    try testing.expectEqual(@as(usize, 4), p.copyNewest(0, &out));
+    const last: u32 = PresentIntervals.capacity + 10;
+    try testing.expectEqualSlices(u32, &.{ last - 3, last - 2, last - 1, last }, &out);
+    // Only what came after `since`.
+    try testing.expectEqual(@as(usize, 2), p.copyNewest(p.written.load(.monotonic) - 2, &out));
+    try testing.expectEqual(@as(usize, 0), p.copyNewest(p.written.load(.monotonic), &out));
+    try testing.expectEqual(@as(u64, last), c.present_interval_max_us.load(.monotonic));
+}
 const imagepkg = @import("image.zig");
 const ImageState = imagepkg.State;
 const shadertoy = @import("shadertoy.zig");
@@ -388,6 +471,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// drawn, cell rebuilds, and frames drawn while a color blend
         /// ran. Atomic: any thread may read them.
         counters: RenderCounters = .{},
+
+        /// When the hold the renderer is seeing began (`RenderCounters.holds`).
+        hold_started: ?std.Io.Timestamp = null,
 
         /// Our overlay state, if any.
         overlay: ?Overlay = null,
@@ -1642,12 +1728,25 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 defer state.unlockDemand(global.io());
 
                 // While frames are held (synchronized output), we pause
-                // all rendering.
-                if (!state.renderable()) {
+                // all rendering, except a viewport wholly in scrollback
+                // while only the program holds them: those rows are stable,
+                // so a person scrolling history sees each move at once
+                // (`State.heldViewportRenderable`).
+                const hold = state.hold();
+                self.trackHold(hold != .none);
+                const held_history = hold == .synchronized_output and
+                    state.heldViewportRenderable();
+                if (hold != .none and !held_history) {
                     log.debug("frames held, skipping render", .{});
+                    _ = switch (hold) {
+                        .synchronized_output => self.counters.held_sync_skips.fetchAdd(1, .monotonic),
+                        .hold_frames => self.counters.held_hold_frames_skips.fetchAdd(1, .monotonic),
+                        .none => unreachable,
+                    };
                     if (@hasDecl(GraphicsAPI, "setFramesHeld")) self.api.setFramesHeld(true);
                     return;
                 }
+                if (held_history) _ = self.counters.held_history_renders.fetchAdd(1, .monotonic);
                 if (@hasDecl(GraphicsAPI, "setFramesHeld")) self.api.setFramesHeld(false);
                 {
                     const t = state.terminal;
@@ -1661,7 +1760,11 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // y offset changed, new content was added to the screen.
                 // Update this BEFORE we update our render state so we can
                 // draw the new scrolled data immediately.
-                if (self.config.scroll_to_bottom_on_output) scroll: {
+                //
+                // Not in a frame drawn through a hold: it would move the
+                // viewport onto the active rows the program is still
+                // drawing. The first frame after the hold does it.
+                if (self.config.scroll_to_bottom_on_output and !held_history) scroll: {
                     const br = state.terminal.screens.active.pages.getBottomRight(.screen) orelse break :scroll;
 
                     // If the pin hasn't changed, then don't scroll.
@@ -2049,6 +2152,24 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             self.syncDisplayLink(null, null);
         }
 
+        /// Follow the holds the renderer sees (`RenderCounters.holds`):
+        /// `held` is whether frames are held at this update. Renderer
+        /// thread, terminal lock held.
+        fn trackHold(self: *Self, held: bool) void {
+            if (held == (self.hold_started != null)) return;
+            const now: std.Io.Timestamp = .now(global.io(), .awake);
+            if (held) {
+                self.hold_started = now;
+                return;
+            }
+            const started = self.hold_started.?;
+            self.hold_started = null;
+            const ns: u64 = @intCast(@max(0, started.durationTo(now).nanoseconds));
+            _ = self.counters.holds.fetchAdd(1, .monotonic);
+            _ = self.counters.hold_total_ns.fetchAdd(ns, .monotonic);
+            _ = self.counters.hold_longest_ns.fetchMax(ns, .monotonic);
+        }
+
         /// Draw the frame to the screen.
         ///
         /// If `sync` is true, this will synchronously block until
@@ -2281,6 +2402,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 frame.target.program_fresh = self.cells_program_fresh and
                     self.cells_screen == packScreen(self.size.screen);
             }
+
+            // The renderer's own frame pace (`PresentIntervals`).
+            self.counters.present_intervals.record(&self.counters, .now(global.io(), .awake));
 
             // Get a frame context from the graphics API.
             var frame_ctx = try self.api.beginFrame(self, &frame.target);

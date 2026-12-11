@@ -2360,6 +2360,16 @@ pub const CAPI = struct {
         renderer_compression_timer_fires: u64,
         io_wakeups: u64,
         io_timer_fires: u64,
+        held_sync_skips: u64,
+        held_hold_frames_skips: u64,
+        held_history_renders: u64,
+        held_scrolls: u64,
+        holds: u64,
+        hold_total_ns: u64,
+        hold_longest_ns: u64,
+        presents: u64,
+        present_intervals_written: u64,
+        present_interval_max_us: u64,
     };
 
     /// The renderer's frame counters. See ghostty.h.
@@ -2389,7 +2399,28 @@ pub const CAPI = struct {
             .renderer_compression_timer_fires = c.compression_timer_fires.load(.monotonic),
             .io_wakeups = surface.core_surface.io_thread.counters.wakeups.load(.monotonic),
             .io_timer_fires = surface.core_surface.io_thread.counters.timer_fires.load(.monotonic),
+            .held_sync_skips = c.held_sync_skips.load(.monotonic),
+            .held_hold_frames_skips = c.held_hold_frames_skips.load(.monotonic),
+            .held_history_renders = c.held_history_renders.load(.monotonic),
+            .held_scrolls = surface.core_surface.renderer_state.held_scrolls.load(.monotonic),
+            .holds = c.holds.load(.monotonic),
+            .hold_total_ns = c.hold_total_ns.load(.monotonic),
+            .hold_longest_ns = c.hold_longest_ns.load(.monotonic),
+            .presents = c.presents.load(.monotonic),
+            .present_intervals_written = c.present_intervals.written.load(.monotonic),
+            .present_interval_max_us = c.present_interval_max_us.load(.monotonic),
         };
+    }
+
+    /// The renderer's newest frame intervals. See ghostty.h.
+    export fn ghostty_surface_present_intervals(
+        surface: *Surface,
+        since: u64,
+        out: ?[*]u32,
+        cap: usize,
+    ) usize {
+        const ptr = out orelse return 0;
+        return surface.core_surface.renderer.counters.present_intervals.copyNewest(since, ptr[0..cap]);
     }
 
     fn hostCounter(surface: *Surface, comptime name: []const u8) u64 {

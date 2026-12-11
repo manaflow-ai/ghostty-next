@@ -190,6 +190,10 @@ jobs:
             -Dtest-filter="frame drawn below the cursor" \
             -Dtest-filter="with the frame option on" \
             -Dtest-filter="set resize anchors frame bottom" \
+            -Dtest-filter="heldViewportRenderable" \
+            -Dtest-filter="PageList viewportOverlapsActive" \
+            -Dtest-filter="PresentIntervals" \
+            -Dtest-filter="manual: no frame shows" \
             --summary all
 
       - name: Build and package
