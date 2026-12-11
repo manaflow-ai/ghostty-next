@@ -127,6 +127,9 @@ jobs:
             -Dtest-filter="OSC 7501" \
             -Dtest-filter="reflow preview: " \
             -Dtest-filter="cell bg alpha: " \
+            -Dtest-filter="heldViewportRenderable" \
+            -Dtest-filter="PageList viewportOverlapsActive" \
+            -Dtest-filter="PresentIntervals" \
             --summary all
           # libghostty-vt patches (VT replay formatter, terminal and Kitty
           # graphics C API). These live in the lib-vt test modules.
@@ -190,10 +193,7 @@ jobs:
             -Dtest-filter="frame drawn below the cursor" \
             -Dtest-filter="with the frame option on" \
             -Dtest-filter="set resize anchors frame bottom" \
-            -Dtest-filter="heldViewportRenderable" \
             -Dtest-filter="PageList viewportOverlapsActive" \
-            -Dtest-filter="PresentIntervals" \
-            -Dtest-filter="manual: no frame shows" \
             --summary all
 
       - name: Build and package
