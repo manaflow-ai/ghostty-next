@@ -2412,15 +2412,19 @@ pub const CAPI = struct {
         };
     }
 
-    /// The renderer's newest frame intervals. See ghostty.h.
+    /// The renderer's frame intervals from a reader's cursor. See ghostty.h.
     export fn ghostty_surface_present_intervals(
         surface: *Surface,
-        since: u64,
+        since: *u64,
         out: ?[*]u32,
         cap: usize,
+        skipped: ?*u64,
     ) usize {
         const ptr = out orelse return 0;
-        return surface.core_surface.renderer.counters.present_intervals.copyNewest(since, ptr[0..cap]);
+        var lost: u64 = 0;
+        const n = surface.core_surface.renderer.counters.present_intervals.copyFrom(since, ptr[0..cap], &lost);
+        if (skipped) |s| s.* += lost;
+        return n;
     }
 
     fn hostCounter(surface: *Surface, comptime name: []const u8) u64 {

@@ -1822,14 +1822,17 @@ GHOSTTY_API void ghostty_surface_set_color_transition(
 // (diagnostics).
 GHOSTTY_API ghostty_surface_render_counters_s ghostty_surface_render_counters(
     ghostty_surface_t);
-// The renderer's newest intervals between the frames it submitted, in
-// microseconds, oldest first: those written after the first `since`
-// (present_intervals_written), at most `cap` and the newest 512. Returns
-// how many it wrote to `out`. Any thread (diagnostics).
+// The intervals between the frames the renderer thread submitted, in
+// microseconds, oldest first, from the reader's cursor `*since` (how many it
+// has read; start at present_intervals_written or 0): at most `cap`, and
+// `*since` moves past them. The renderer keeps the newest 512; ones it
+// overwrote before they were read are skipped and added to `*skipped`
+// (nullable). Returns how many it wrote to `out`. Any thread (diagnostics).
 GHOSTTY_API size_t ghostty_surface_present_intervals(ghostty_surface_t,
-                                                     uint64_t since,
+                                                     uint64_t* since,
                                                      uint32_t* GHOSTTY_NULLABLE out,
-                                                     size_t cap);
+                                                     size_t cap,
+                                                     uint64_t* GHOSTTY_NULLABLE skipped);
 GHOSTTY_API ghostty_input_mods_e ghostty_surface_key_translation_mods(ghostty_surface_t,
                                                                          ghostty_input_mods_e);
 GHOSTTY_API bool ghostty_surface_key(ghostty_surface_t, ghostty_input_key_s);

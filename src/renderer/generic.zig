@@ -80,7 +80,7 @@ pub const RenderCounters = struct {
 /// microseconds, measured on the renderer thread when it begins a frame
 /// (`drawFrameLocked`), so a stall anywhere between output, the terminal
 /// lock and the GPU shows here, never on the main thread's display link.
-/// One writer (the renderer thread); any thread reads (`copyNewest`).
+/// One writer (the renderer thread); any thread reads (`copyFrom`).
 pub const PresentIntervals = struct {
     pub const capacity = 512;
     ring: [capacity]std.atomic.Value(u32) = @splat(.init(0)),
@@ -105,18 +105,26 @@ pub const PresentIntervals = struct {
         _ = counters.present_interval_max_us.fetchMax(us, .monotonic);
     }
 
-    /// Copy the newest intervals written after the first `since` of them,
-    /// oldest first, into `out`: returns how many. Any thread; a slot the
-    /// renderer overwrites during the copy may read as its newer value.
-    pub fn copyNewest(self: *const PresentIntervals, since: u64, out: []u32) usize {
+    /// Copy intervals oldest first from the cursor `since.*` (the count of
+    /// intervals already read), at most `out.len`, and move the cursor past
+    /// them. Intervals the ring overwrote before they were read are skipped:
+    /// the cursor jumps over them, and `skipped.*` grows by their count.
+    /// Returns how many it copied. Any thread; a slot the renderer
+    /// overwrites during the copy may read as its newer value.
+    pub fn copyFrom(self: *const PresentIntervals, since: *u64, out: []u32, skipped: *u64) usize {
         const n = self.written.load(.acquire);
-        if (n <= since) return 0;
-        const avail: u64 = @min(n - since, capacity, out.len);
-        const start = n - avail;
-        for (0..@intCast(avail)) |i| {
-            out[i] = self.ring[(start + i) % capacity].load(.monotonic);
+        if (n <= since.*) return 0;
+        const oldest = n -| capacity;
+        if (since.* < oldest) {
+            skipped.* += oldest - since.*;
+            since.* = oldest;
         }
-        return @intCast(avail);
+        const count: usize = @intCast(@min(n - since.*, out.len));
+        for (0..count) |i| {
+            out[i] = self.ring[@intCast((since.* + i) % capacity)].load(.monotonic);
+        }
+        since.* += count;
+        return count;
     }
 };
 
@@ -131,13 +139,22 @@ test "PresentIntervals keeps the newest intervals" {
     }
     try testing.expectEqual(@as(u64, PresentIntervals.capacity + 10), c.presents.load(.monotonic));
     try testing.expectEqual(@as(u64, PresentIntervals.capacity + 9), p.written.load(.monotonic));
-    var out: [4]u32 = undefined;
-    try testing.expectEqual(@as(usize, 4), p.copyNewest(0, &out));
     const last: u32 = PresentIntervals.capacity + 10;
-    try testing.expectEqualSlices(u32, &.{ last - 3, last - 2, last - 1, last }, &out);
-    // Only what came after `since`.
-    try testing.expectEqual(@as(usize, 2), p.copyNewest(p.written.load(.monotonic) - 2, &out));
-    try testing.expectEqual(@as(usize, 0), p.copyNewest(p.written.load(.monotonic), &out));
+    // A reader at 0 lost the 9 intervals the ring overwrote, then reads on
+    // from the oldest kept one, oldest first, in pieces.
+    var since: u64 = 0;
+    var skipped: u64 = 0;
+    var out: [4]u32 = undefined;
+    try testing.expectEqual(@as(usize, 4), p.copyFrom(&since, &out, &skipped));
+    try testing.expectEqual(@as(u64, 9), skipped);
+    try testing.expectEqual(@as(u64, 13), since);
+    try testing.expectEqualSlices(u32, &.{ 11, 12, 13, 14 }, &out);
+    // The rest, then nothing more: no interval is read twice.
+    var all: [PresentIntervals.capacity]u32 = undefined;
+    try testing.expectEqual(@as(usize, PresentIntervals.capacity - 4), p.copyFrom(&since, &all, &skipped));
+    try testing.expectEqual(last, all[PresentIntervals.capacity - 5]);
+    try testing.expectEqual(@as(usize, 0), p.copyFrom(&since, &all, &skipped));
+    try testing.expectEqual(@as(u64, 9), skipped);
     try testing.expectEqual(@as(u64, last), c.present_interval_max_us.load(.monotonic));
 }
 const imagepkg = @import("image.zig");
