@@ -44,6 +44,7 @@ pub fn init() !IOSurfaceLayer {
     layer.setInstanceVariable("present_ctx", .{ .value = null });
     layer.setInstanceVariable("shown", .{ .value = null });
     layer.setInstanceVariable("shown_before", .{ .value = null });
+    layer.setInstanceVariable("handed", .{ .value = null });
 
     return .{ .layer = layer };
 }
@@ -131,6 +132,9 @@ fn setContents(layer: objc.Object, surface: ?*IOSurface) void {
         shownRecord(layer, "shown_before").store(was, .monotonic);
         shown.store(next, .release);
     }
+    // After `shown`, for the same reason: `handedOver` is read before
+    // `showing`. A newer frame that was handed over meanwhile stays.
+    if (next != 0) _ = shownRecord(layer, "handed").cmpxchgStrong(next, 0, .release, .monotonic);
     layer.setProperty("contents", @as(?*anyopaque, @ptrCast(surface)));
 }
 
@@ -144,6 +148,20 @@ pub fn showing(self: *const IOSurfaceLayer, surface: *const IOSurface) enum { no
     if (shownRecord(self.layer, "shown").load(.acquire) == address) return .now;
     if (shownRecord(self.layer, "shown_before").load(.monotonic) == address) return .before;
     return .no;
+}
+
+/// Records `surface` as the newest frame that is handed over: whoever shows
+/// it (`setContents`) clears the record. Call before the surface is marked in
+/// use (`IOSurface.retainInUse`): a dropped frame loses that mark, not this.
+pub fn handOver(self: *const IOSurfaceLayer, surface: *const IOSurface) void {
+    shownRecord(self.layer, "handed").store(@intFromPtr(surface), .release);
+}
+
+/// Whether `surface` is the newest frame handed over (`handOver`) and not
+/// shown since. Read it before `showing`, which then has the frame if it was
+/// shown between the two. Any thread that keeps the layer alive; no lock.
+pub fn handedOver(self: *const IOSurfaceLayer, surface: *const IOSurface) bool {
+    return shownRecord(self.layer, "handed").load(.acquire) == @intFromPtr(surface);
 }
 
 /// One frame that became the layer's contents, for the embedder's present callback (`setPresentCallback`). Read
@@ -589,6 +607,7 @@ fn getSubclass() error{ObjCFailed}!objc.Class {
     if (!subclass.addIvar("present_ctx")) return error.ObjCFailed;
     if (!subclass.addIvar("shown")) return error.ObjCFailed;
     if (!subclass.addIvar("shown_before")) return error.ObjCFailed;
+    if (!subclass.addIvar("handed")) return error.ObjCFailed;
 
     subclass.replaceMethod("display", struct {
         fn display(target: objc.c.id, sel: objc.c.SEL) callconv(.c) void {

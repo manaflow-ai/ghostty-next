@@ -59,7 +59,8 @@ pub const RenderCounters = struct {
     compression_timer_fires: std.atomic.Value(u64) = .init(0),
     /// The swap chain had no buffer for a frame at once (`SwapChain.nextFrame`):
     /// frames that waited for one, frames put off to the next refresh, and
-    /// frames drawn into a buffer the screen may still have shown.
+    /// frames that got a new buffer in place of one that stayed in use (or,
+    /// with too many of those, were drawn into one).
     buffer_waits: std.atomic.Value(u64) = .init(0),
     frames_put_off: std.atomic.Value(u64) = .init(0),
     overdue_draws: std.atomic.Value(u64) = .init(0),
@@ -437,9 +438,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// Which frame state the next frame uses. A frame state is not
             /// reused while its target is on screen or about to be.
             slots: swap_slots.SwapSlots(buf_count) = .{},
-            /// When the frame that is due was first put off (`nextFrame`),
-            /// null when none is.
+            /// Since when a frame is put off with no other on its way
+            /// (`nextFrame`), null when none is.
             put_off_at: ?std.Io.Timestamp = null,
+            /// Targets that were replaced while something still used them
+            /// (`replaceTarget`): the memory this chain can take beyond its
+            /// own buffers. Each is freed at the first draw after its last use
+            /// ends, or with the chain.
+            retired: [buf_count]?Target = @splat(null),
             /// Semaphore that we wait on to make sure we have an available
             /// frame state struct so we can start working on a new frame.
             frame_sema: std.Io.Semaphore = .{ .permits = buf_count },
@@ -461,7 +467,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 for (0..buf_count) |_| self.frame_sema.waitUncancelable(
                     global.io(),
                 );
-                for (&self.frames) |*frame| frame.deinit();
+                self.deinitFrames();
             }
 
             /// Wait at most `timeout_ns` for every in-flight frame to
@@ -487,7 +493,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             /// Free the frames after `waitIdle` returned true.
             pub fn deinitIdle(self: *SwapChain) void {
-                for (&self.frames) |*frame| frame.deinit();
+                self.deinitFrames();
             }
 
             /// How long a draw waits for a buffer. The system lets go of a
@@ -496,11 +502,22 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const buffer_wait_ns = 4 * std.time.ns_per_ms;
             /// How often it looks. A completed frame ends a step early.
             const buffer_wait_step_ns = 250 * std.time.ns_per_us;
-            /// How long a frame may be put off. After that it is drawn into a
-            /// buffer the screen may still show, never the layer's own: a
-            /// buffer that something else holds for good must not stop the
-            /// terminal.
+            /// How long a frame may be put off with no other frame on its way:
+            /// three refreshes at 60 Hz, more than the screen needs to let go
+            /// of a buffer. Something else holds one then (a second layer, a
+            /// screen capture), maybe for good, so the frame gets a new target
+            /// in place of that one: it waits once, not for every frame.
+            const replace_after_ns = 50 * std.time.ns_per_ms;
+            /// The same with `retired` full: the frame is drawn into a buffer
+            /// that is still held, never the layer's own.
             const put_off_limit_ns = 100 * std.time.ns_per_ms;
+
+            const Next = struct {
+                frame: *FrameState,
+                /// The frame state's target is still in use: call
+                /// `replaceTarget` before drawing.
+                replace: bool = false,
+            };
 
             /// Get a frame state to draw to, whose target nothing shows and
             /// nothing is about to show. Must be paired with a call to
@@ -508,49 +525,114 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             ///
             /// With every frame state taken this waits `buffer_wait_ns`.
             /// After that null means: put the frame off, the caller draws it
-            /// at the next refresh. A sync draw is never put off: it takes
-            /// the oldest frame state the layer does not show, once the GPU
-            /// is done with one. `uses` is a `FrameUses` (`SwapSlots.take`).
+            /// at the next refresh. While another frame is on its way it is
+            /// put off for as long as that takes: the frame could not be
+            /// shown before it, and frees a buffer when it is shown.
+            ///
+            /// A sync draw, which runs on the main thread, is never put off.
+            /// It takes the frame that waits for the main thread at once: its
+            /// own is newer, and present numbers keep the older one off the
+            /// screen (`Metal.present`). With none waiting it replaces a
+            /// target that is still in use. `uses` is a `FrameUses`
+            /// (`SwapSlots.take`).
             pub fn nextFrame(
                 self: *SwapChain,
                 uses: anytype,
                 sync: bool,
                 counters: *RenderCounters,
-            ) ?*FrameState {
-                if (self.slots.take(uses, false)) |i| return self.taken(i);
+            ) ?Next {
+                if (self.takeUnused(uses, sync)) |i| return self.taken(i, false);
 
                 const io = global.io();
                 _ = counters.buffer_waits.fetchAdd(1, .monotonic);
                 const start: std.Io.Timestamp = .now(io, .awake);
                 while (start.untilNow(io, .awake).nanoseconds < buffer_wait_ns) {
                     self.waitCompletion(buffer_wait_step_ns);
-                    if (self.slots.take(uses, false)) |i| return self.taken(i);
+                    if (self.takeUnused(uses, sync)) |i| return self.taken(i, false);
                 }
 
-                const overdue = sync or if (self.put_off_at) |at|
-                    at.untilNow(io, .awake).nanoseconds >= put_off_limit_ns
-                else
-                    false;
-                if (overdue) while (true) {
-                    if (self.slots.take(uses, true)) |i| {
+                const has_room = for (self.retired) |retired| {
+                    if (retired == null) break true;
+                } else false;
+
+                if (sync) while (true) {
+                    if (self.takeInUse(uses)) |i| {
                         _ = counters.overdue_draws.fetchAdd(1, .monotonic);
-                        return self.taken(i);
+                        return self.taken(i, has_room);
                     }
                     // Every other frame state is on the GPU.
-                    if (!sync) break;
                     self.waitCompletion(buffer_wait_step_ns);
+                    if (self.takeUnused(uses, sync)) |i| return self.taken(i, false);
                 };
 
-                if (self.put_off_at == null) self.put_off_at = start;
+                if (self.slots.onItsWay(uses)) {
+                    self.put_off_at = null;
+                } else if (self.put_off_at) |at| {
+                    const limit: u64 = if (has_room) replace_after_ns else put_off_limit_ns;
+                    if (at.untilNow(io, .awake).nanoseconds >= limit) {
+                        if (self.takeInUse(uses)) |i| {
+                            _ = counters.overdue_draws.fetchAdd(1, .monotonic);
+                            return self.taken(i, has_room);
+                        }
+                    }
+                } else self.put_off_at = start;
+
                 _ = counters.frames_put_off.fetchAdd(1, .monotonic);
                 return null;
             }
 
-            fn taken(self: *SwapChain, index: usize) *FrameState {
+            /// A frame state whose target can be drawn into as it is.
+            fn takeUnused(self: *SwapChain, uses: anytype, sync: bool) ?usize {
+                if (self.slots.take(uses, .free)) |i| return i;
+                return if (sync) self.slots.take(uses, .waiting) else null;
+            }
+
+            /// A frame state whose target is still in use, but not the layer's.
+            /// First one that is held: the replaced one is free again as soon
+            /// as this frame is shown.
+            fn takeInUse(self: *SwapChain, uses: anytype) ?usize {
+                return self.slots.take(uses, .held) orelse
+                    self.slots.take(uses, .replaced);
+            }
+
+            /// Gives `frame` (`Next.replace`) a new target of the same size.
+            /// The old one is kept in `retired` while it is in use.
+            pub fn replaceTarget(
+                self: *SwapChain,
+                api: GraphicsAPI,
+                frame: *FrameState,
+            ) !void {
+                const place = for (&self.retired) |*retired| {
+                    if (retired.* == null) break retired;
+                } else unreachable;
+                const target = try api.initTarget(frame.target.width, frame.target.height);
+                place.* = frame.target;
+                frame.target = target;
+            }
+
+            /// Frees the targets in `retired` that nothing uses any more.
+            pub fn reapRetired(self: *SwapChain, api: *const GraphicsAPI) void {
+                if (comptime !@hasDecl(GraphicsAPI, "targetUse")) return;
+                for (&self.retired) |*retired| if (retired.*) |*target| {
+                    if (api.targetUse(target) != .free) continue;
+                    target.deinit();
+                    retired.* = null;
+                };
+            }
+
+            fn deinitFrames(self: *SwapChain) void {
+                for (&self.frames) |*frame| frame.deinit();
+                for (&self.retired) |*retired| if (retired.*) |*target| {
+                    target.deinit();
+                    retired.* = null;
+                };
+            }
+
+            fn taken(self: *SwapChain, index: usize, replace: bool) Next {
                 // Free since `releaseFrame`, or about to be posted by it.
                 self.frame_sema.waitUncancelable(global.io());
                 self.put_off_at = null;
-                return &self.frames[index];
+                return .{ .frame = &self.frames[index], .replace = replace };
             }
 
             /// Waits until a frame completes, at most `timeout_ns`.
@@ -1486,6 +1568,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// until the main thread starts it, and the render thread draws
         /// immediately in the meantime.
         pub fn hasVsync(self: *const Self) bool {
+            if (comptime builtin.is_test) if (test_vsync) |running| return running;
             if (comptime DisplayLink == void) return false;
             const display_link = self.display_link orelse return false;
             return display_link.isRunning();
@@ -1631,17 +1714,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
 
             if (display_id) |id| display_link.setDisplay(id);
 
-            const should_run =
-                // Non-visible windows never vsync
-                self.visible and
+            display_link.setRunning(self.wantsDisplayLink());
+        }
+
+        /// Whether the display link has something to draw at a refresh.
+        ///
+        /// Must be called on the render thread.
+        fn wantsDisplayLink(self: *const Self) bool {
+            // Non-visible windows never vsync
+            return self.visible and
                 // Only vsync if we have cell or image changes, a frame that
                 // was put off, or animation
                 (self.cells_rebuilt or
                     self.images_rebuilt or
                     self.frame_put_off or
                     self.animationWake() != null);
-
-            display_link.setRunning(should_run);
         }
 
         /// Set the new font grid.
@@ -2284,7 +2371,8 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // asked for this draw stays as it is, and our caller has the
             // display link run: the next refresh (or an update before it)
             // draws the newest cells.
-            const frame = swap_chain.nextFrame(FrameUses{
+            swap_chain.reapRetired(&self.api);
+            const next = swap_chain.nextFrame(FrameUses{
                 .api = &self.api,
                 .frames = &swap_chain.frames,
                 .width = surface_size.width,
@@ -2294,7 +2382,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 self.frame_put_off = true;
                 return true;
             };
+            const frame = next.frame;
             errdefer swap_chain.releaseFrame(&frame.target);
+            if (next.replace) try swap_chain.replaceTarget(self.api, frame);
             self.frame_put_off = false;
             self.cells_rebuilt = false;
             self.images_rebuilt = false;
@@ -4510,6 +4600,9 @@ fn rowKey(
     return h.final();
 }
 
+/// What `hasVsync` answers in a test, null: the display link's state.
+var test_vsync: ?bool = null;
+
 /// A swap chain with frames that hold nothing, and what the screen does with
 /// each: `SwapChain.nextFrame` touches neither the GPU nor a screen.
 const TestSwapChain = struct {
@@ -4518,6 +4611,8 @@ const TestSwapChain = struct {
     chain: SwapChain = .{ .frames = undefined },
     uses: [SwapChain.buf_count]swap_slots.Use = @splat(.free),
     counters: RenderCounters = .{},
+    /// The last draw gets a new target (`Next.replace`).
+    replaced: bool = false,
 
     pub fn use(self: *const TestSwapChain, index: usize) swap_slots.Use {
         return self.uses[index];
@@ -4525,13 +4620,21 @@ const TestSwapChain = struct {
 
     /// The index of the frame state the next draw gets, null: put off.
     fn next(self: *TestSwapChain, sync: bool) ?usize {
-        const frame = self.chain.nextFrame(self, sync, &self.counters) orelse return null;
-        for (&self.chain.frames, 0..) |*f, i| if (f == frame) return i;
+        const taken = self.chain.nextFrame(self, sync, &self.counters) orelse return null;
+        self.replaced = taken.replace;
+        for (&self.chain.frames, 0..) |*f, i| if (f == taken.frame) return i;
         unreachable;
     }
 
     fn complete(self: *TestSwapChain, index: usize) void {
         self.chain.releaseFrame(&self.chain.frames[index].target);
+    }
+
+    fn expectCounters(self: *const TestSwapChain, waits: u64, put_off: u64, overdue: u64) !void {
+        const testing = std.testing;
+        try testing.expectEqual(waits, self.counters.buffer_waits.load(.monotonic));
+        try testing.expectEqual(put_off, self.counters.frames_put_off.load(.monotonic));
+        try testing.expectEqual(overdue, self.counters.overdue_draws.load(.monotonic));
     }
 };
 
@@ -4540,38 +4643,112 @@ test "swap chain: a frame that finds every buffer taken is put off, and drawn on
     if (comptime TestSwapChain.SwapChain.buf_count != 3) return error.SkipZigTest;
     var t: TestSwapChain = .{};
     for (0..3) |_| t.complete(t.next(false).?);
-    try testing.expectEqual(@as(u64, 0), t.counters.buffer_waits.load(.monotonic));
+    try t.expectCounters(0, 0, 0);
 
     // Round robin would draw into 0, the picture on screen.
-    t.uses = .{ .shown, .busy, .busy };
+    t.uses = .{ .shown, .replaced, .held };
     try testing.expectEqual(@as(?usize, null), t.next(false));
-    try testing.expectEqual(@as(u64, 1), t.counters.buffer_waits.load(.monotonic));
-    try testing.expectEqual(@as(u64, 1), t.counters.frames_put_off.load(.monotonic));
+    try t.expectCounters(1, 1, 0);
     try testing.expect(t.chain.put_off_at != null);
 
     // The next refresh: the system let go of one.
-    t.uses = .{ .shown, .busy, .free };
+    t.uses = .{ .shown, .replaced, .free };
     try testing.expectEqual(@as(?usize, 2), t.next(false));
+    try testing.expect(!t.replaced);
     try testing.expect(t.chain.put_off_at == null);
-    try testing.expectEqual(@as(u64, 0), t.counters.overdue_draws.load(.monotonic));
+    try t.expectCounters(1, 1, 0);
     t.complete(2);
     // Nothing is left marked: hiding the surface gets every frame at once.
     try testing.expect(t.chain.waitIdle(0));
 }
 
-test "swap chain: a frame put off for long is drawn, but never into the shown buffer" {
+test "swap chain: a frame is put off for as long as another is on its way" {
+    const testing = std.testing;
+    if (comptime TestSwapChain.SwapChain.buf_count != 3) return error.SkipZigTest;
+    const SwapChain = TestSwapChain.SwapChain;
+    const io = global.io();
+    var t: TestSwapChain = .{};
+    for (0..3) |_| t.complete(t.next(false).?);
+
+    // The main thread stalls before it shows 2, then the GPU before it has
+    // drawn 2: no other frame could be shown before that one.
+    for ([_]bool{ false, true }) |gpu| {
+        t.uses = .{ .shown, .replaced, if (gpu) .free else .waiting };
+        if (gpu) try testing.expectEqual(@as(?usize, 2), t.next(false));
+        const start: std.Io.Timestamp = .now(io, .awake);
+        while (start.untilNow(io, .awake).nanoseconds < SwapChain.put_off_limit_ns + 20 * std.time.ns_per_ms) {
+            try testing.expectEqual(@as(?usize, null), t.next(false));
+            try testing.expect(t.chain.put_off_at == null);
+        }
+        if (gpu) t.complete(2);
+    }
+
+    // It is shown, and nothing else is on its way: from now on a buffer that
+    // stays in use is in the way.
+    t.uses = .{ .replaced, .held, .shown };
+    try testing.expectEqual(@as(?usize, null), t.next(false));
+    try testing.expect(t.chain.put_off_at != null);
+    try testing.expectEqual(@as(u64, 0), t.counters.overdue_draws.load(.monotonic));
+}
+
+test "swap chain: a buffer that something else holds for good holds up one frame" {
     const testing = std.testing;
     if (comptime TestSwapChain.SwapChain.buf_count != 3) return error.SkipZigTest;
     const io = global.io();
     var t: TestSwapChain = .{};
     for (0..3) |_| t.complete(t.next(false).?);
-    // Something holds two buffers for good.
-    t.uses = .{ .shown, .busy, .busy };
+
+    // 0 is shown, 1 was before it, and a second layer or a screen capture
+    // keeps 2. The layer changes only with a new frame, so 1 stays taken.
+    var shown: usize = 0;
+    var replaced: usize = 1;
+    var held: ?usize = 2;
+    var put_off: u64 = 0;
+    const start: std.Io.Timestamp = .now(io, .awake);
+    var frames: usize = 0;
+    while (frames < 60) {
+        t.uses = @splat(.free);
+        if (held) |i| t.uses[i] = .held;
+        t.uses[replaced] = .replaced;
+        t.uses[shown] = .shown;
+        const i = t.next(false) orelse {
+            // Only the first frame waits.
+            try testing.expectEqual(@as(usize, 0), frames);
+            put_off += 1;
+            continue;
+        };
+        // It does not draw into the held buffer: that gets a new target, and
+        // leaves the chain with the old one.
+        try testing.expectEqual(frames == 0, t.replaced);
+        if (frames == 0) {
+            try testing.expectEqual(held, i);
+            held = null;
+            try testing.expect(start.untilNow(io, .awake).nanoseconds >=
+                TestSwapChain.SwapChain.replace_after_ns);
+        }
+        t.complete(i);
+        replaced = shown;
+        shown = i;
+        frames += 1;
+    }
+    try testing.expect(put_off > 0);
+    try t.expectCounters(put_off + 1, put_off, 1);
+}
+
+test "swap chain: with too many buffers held, a frame is drawn into one at last, never into the shown one" {
+    const testing = std.testing;
+    if (comptime TestSwapChain.SwapChain.buf_count != 3) return error.SkipZigTest;
+    const io = global.io();
+    var t: TestSwapChain = .{};
+    for (0..3) |_| t.complete(t.next(false).?);
+    for (&t.chain.retired) |*retired| retired.* = @as(renderer.Renderer.API.Target, undefined);
+    t.uses = .{ .shown, .replaced, .held };
     const start: std.Io.Timestamp = .now(io, .awake);
     const drawn = while (true) {
         if (t.next(false)) |i| break i;
     };
-    try testing.expectEqual(@as(usize, 1), drawn);
+    try testing.expectEqual(@as(usize, 2), drawn);
+    try testing.expect(!t.replaced);
     try testing.expect(start.untilNow(io, .awake).nanoseconds >=
         TestSwapChain.SwapChain.put_off_limit_ns);
     try testing.expectEqual(@as(u64, 1), t.counters.overdue_draws.load(.monotonic));
@@ -4582,10 +4759,20 @@ test "swap chain: a sync draw is never put off" {
     if (comptime TestSwapChain.SwapChain.buf_count != 3) return error.SkipZigTest;
     var t: TestSwapChain = .{};
     for (0..3) |_| t.complete(t.next(false).?);
-    t.uses = .{ .busy, .shown, .busy };
-    try testing.expectEqual(@as(?usize, 0), t.next(true));
-    try testing.expectEqual(@as(u64, 0), t.counters.frames_put_off.load(.monotonic));
-    try testing.expectEqual(@as(u64, 1), t.counters.overdue_draws.load(.monotonic));
+
+    // The frame that waits for the main thread, which draws now: at once.
+    t.uses = .{ .replaced, .shown, .waiting };
+    try testing.expectEqual(@as(?usize, 2), t.next(true));
+    try testing.expect(!t.replaced);
+    try t.expectCounters(0, 0, 0);
+    t.complete(2);
+
+    // None waits: 1 may be on the glass, for a change the main thread has not
+    // committed yet, so it gets a new target.
+    t.uses = .{ .replaced, .held, .shown };
+    try testing.expectEqual(@as(?usize, 1), t.next(true));
+    try testing.expect(t.replaced);
+    try t.expectCounters(1, 0, 1);
 }
 
 test "swap chain: a sync draw waits for the GPU when it has every buffer, any other draw is put off" {
@@ -4606,4 +4793,250 @@ test "swap chain: a sync draw waits for the GPU when it has every buffer, any ot
     const gpu = try std.Thread.spawn(.{}, Gpu.run, .{&t});
     defer gpu.join();
     try testing.expectEqual(@as(?usize, 1), t.next(true));
+}
+
+test "swap chain: a main-thread draw takes the frame that waits for the main thread, which then shows nothing" {
+    const testing = std.testing;
+    const Live = renderer.Renderer;
+    const Api = Live.API;
+    if (comptime !@hasDecl(Api, "testMetal")) return error.SkipZigTest;
+    try testing.expect(Api.testIsMainThread());
+    const pool = @import("objc").AutoreleasePool.init();
+    defer pool.deinit();
+    const device = Api.testDevice();
+    var api = try Api.testMetal(&device);
+    defer Api.testDeinit(&api);
+    api.layer.layer.setProperty("contentsScale", @as(f64, 1));
+    api.layer.layer.setProperty("bounds", @import("macos").graphics.Rect{
+        .origin = .{ .x = 0, .y = 0 },
+        .size = .{ .width = 80, .height = 60 },
+    });
+    const Presents = struct {
+        calls: u32 = 0,
+
+        fn record(userdata: ?*anyopaque, _: *const apprt.Present) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.calls += 1;
+        }
+    };
+    var presents: Presents = .{};
+    api.layer.setPresentCallback(Presents.record, &presents);
+
+    var chain: Live.SwapChain = .{ .frames = undefined };
+    for (&chain.frames) |*frame| {
+        frame.target = Api.testTarget(&api, try Api.testSurface(80, 60));
+        frame.target_config_modified = 0;
+    }
+    defer for (&chain.frames) |*frame| frame.target.surface.release();
+    var counters: RenderCounters = .{};
+    const uses: Live.FrameUses = .{
+        .api = &api,
+        .frames = &chain.frames,
+        .width = 80,
+        .height = 60,
+        .target_config_modified = 0,
+    };
+
+    // The iPhone's path. The layer shows 1, which replaced 0; 2 waits for its
+    // main-queue block while the main thread draws.
+    for (0..3) |i| {
+        const frame = chain.nextFrame(uses, i < 2, &counters).?.frame;
+        try testing.expectEqual(&chain.frames[i], frame);
+        if (i < 2) try api.present(frame.target, true) else try Api.testPresentOffMain(&api, frame.target);
+        chain.releaseFrame(&frame.target);
+    }
+    try testing.expectEqual(@as(u32, 2), presents.calls);
+    const next = chain.nextFrame(uses, true, &counters).?;
+    try testing.expectEqual(&chain.frames[2], next.frame);
+    try testing.expect(!next.replace);
+    try testing.expectEqual(@as(u64, 0), counters.buffer_waits.load(.monotonic));
+    try api.present(next.frame.target, true);
+    chain.releaseFrame(&next.frame.target);
+    try testing.expectEqual(@as(u32, 3), presents.calls);
+
+    // The block of the older frame finds its buffer with a newer one in it.
+    Api.testDrainMain();
+    try testing.expectEqual(@as(u32, 3), presents.calls);
+    try testing.expectEqual(swap_slots.Use.shown, uses.use(2));
+    try testing.expectEqual(swap_slots.Use.replaced, uses.use(1));
+    try testing.expectEqual(swap_slots.Use.free, uses.use(0));
+}
+
+test "swap chain: a replaced target is freed once nothing uses it" {
+    const testing = std.testing;
+    const Live = renderer.Renderer;
+    const Api = Live.API;
+    if (comptime !@hasDecl(Api, "testMetal")) return error.SkipZigTest;
+    const pool = @import("objc").AutoreleasePool.init();
+    defer pool.deinit();
+    const device = Api.Device.init(testing.allocator, .{}) catch return error.SkipZigTest;
+    defer device.deinit(testing.allocator);
+    var api = try Api.testMetal(device);
+    defer Api.testDeinit(&api);
+
+    var chain: Live.SwapChain = .{ .frames = undefined };
+    const frame = &chain.frames[1];
+    frame.target = try api.initTarget(80, 60);
+    defer frame.target.deinit();
+    const old = frame.target.surface;
+    // Something reads it, and so keeps it.
+    old.retainInUse();
+    try chain.replaceTarget(api, frame);
+    try testing.expect(frame.target.surface != old);
+    try testing.expectEqual(@as(usize, 80), frame.target.width);
+    try testing.expectEqual(@as(usize, 60), frame.target.height);
+    try testing.expectEqual(swap_slots.Use.free, api.targetUse(&frame.target));
+
+    chain.reapRetired(&api);
+    try testing.expectEqual(old, chain.retired[0].?.surface);
+    old.releaseInUse();
+    chain.reapRetired(&api);
+    try testing.expect(chain.retired[0] == null);
+}
+
+/// A renderer with only what a draw reads until it has a buffer: every
+/// buffer is in use and one waits for the main thread, so the draw is put off.
+const TestPutOff = struct {
+    const Live = renderer.Renderer;
+    const Api = Live.API;
+    const supported = @hasDecl(Api, "testMetal");
+    const Queue = @import("../App.zig").Mailbox.Queue;
+
+    device: Api.Device,
+    rt_app: apprt.App,
+    queue: *Queue,
+    renderer: Live,
+
+    fn init(self: *TestPutOff) !void {
+        self.* = .{
+            .device = Api.testDevice(),
+            .rt_app = .{},
+            .queue = try Queue.create(std.testing.allocator),
+            .renderer = undefined,
+        };
+        const r = &self.renderer;
+        r.api = try Api.testMetal(&self.device);
+        r.api.host_size.store((80 << 32) | 60, .release);
+        r.size = .{
+            .screen = .{ .width = 80, .height = 60 },
+            .cell = .{ .width = 10, .height = 20 },
+            .padding = .{},
+        };
+        // Only stored in the queued messages, never read.
+        r.surface_mailbox = .{ .surface = undefined, .app = .{ .rt_app = &self.rt_app, .mailbox = self.queue } };
+        r.config.custom_shader_animation = .false;
+        r.has_custom_shaders = false;
+        r.color_blend = .{};
+        r.kitty_animation_clock = null;
+        r.kitty_animation_next_ms = null;
+        r.display_link = null;
+        r.display_realized = true;
+        r.visible = true;
+        r.focused = true;
+        r.target_config_modified = 0;
+        r.cells_rebuilt = false;
+        r.images_rebuilt = false;
+        r.frame_put_off = false;
+        r.scrollbar = .{ .total = 100, .offset = 20, .len = 3 };
+        r.scrollbar_dirty = false;
+        r.counters = .{};
+        r.swap_chain = .{ .frames = undefined };
+        for (&r.swap_chain.?.frames) |*frame| {
+            frame.target = Api.testTarget(&r.api, try Api.testSurface(80, 60));
+            frame.target_config_modified = 0;
+        }
+        const frames = &r.swap_chain.?.frames;
+        r.api.layer.setSurfaceSync(frames[0].target.surface);
+        r.api.layer.setSurfaceSync(frames[1].target.surface);
+        r.api.layer.handOver(frames[2].target.surface);
+        frames[2].target.surface.retainInUse();
+    }
+
+    fn deinit(self: *TestPutOff) void {
+        const r = &self.renderer;
+        for (&r.swap_chain.?.frames, 0..) |*frame, i| {
+            if (i == 2) frame.target.surface.releaseInUse();
+            frame.target.surface.release();
+        }
+        Api.testDeinit(&r.api);
+        self.queue.destroy(std.testing.allocator);
+    }
+
+    /// The scrollbar reports that reached the app since the last call.
+    fn scrollbars(self: *TestPutOff) usize {
+        var count: usize = 0;
+        while (self.queue.pop(global.io())) |msg| switch (msg) {
+            .surface_message => |surface| if (surface.message == .scrollbar) {
+                count += 1;
+            },
+            else => {},
+        };
+        return count;
+    }
+};
+
+test "put off: the next draw still draws the frame, and its scrollbar waits with it" {
+    const testing = std.testing;
+    if (comptime !TestPutOff.supported) return error.SkipZigTest;
+    const pool = @import("objc").AutoreleasePool.init();
+    defer pool.deinit();
+    var t: TestPutOff = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = &t.renderer;
+    // With a display link nothing but the frame itself asks for the draw.
+    test_vsync = true;
+    defer test_vsync = null;
+
+    r.cells_rebuilt = true;
+    r.scrollbar_dirty = true;
+    try testing.expect(try r.drawFrameLocked(false));
+    try testing.expectEqual(@as(u64, 1), r.counters.frames_put_off.load(.monotonic));
+    try testing.expect(r.frame_put_off);
+    try testing.expect(r.cells_rebuilt);
+    // The rows the scrollbar describes are not on screen yet.
+    try testing.expectEqual(@as(usize, 0), t.scrollbars());
+    try testing.expect(r.scrollbar_dirty);
+
+    // Nothing changed since: the frame is still due.
+    r.cells_rebuilt = false;
+    try testing.expect(try r.drawFrameLocked(false));
+    try testing.expectEqual(@as(u64, 2), r.counters.frames_put_off.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), t.scrollbars());
+
+    // Drawn (by the main thread, for one): the report goes out.
+    r.frame_put_off = false;
+    try testing.expect(try r.drawFrameLocked(false));
+    try testing.expectEqual(@as(u64, 2), r.counters.frames_put_off.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), t.scrollbars());
+    try testing.expect(!r.scrollbar_dirty);
+}
+
+test "put off: the display link runs until the frame is drawn, and without one a timer draws it" {
+    const testing = std.testing;
+    if (comptime !TestPutOff.supported) return error.SkipZigTest;
+    const pool = @import("objc").AutoreleasePool.init();
+    defer pool.deinit();
+    var t: TestPutOff = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = &t.renderer;
+    defer test_vsync = null;
+
+    test_vsync = true;
+    try testing.expect(!r.wantsDisplayLink());
+    try testing.expect(r.animationWake() == null);
+    r.frame_put_off = true;
+    try testing.expect(r.wantsDisplayLink());
+    try testing.expect(r.animationWake() == null);
+    r.visible = false;
+    try testing.expect(!r.wantsDisplayLink());
+    r.visible = true;
+
+    test_vsync = false;
+    const wake = r.animationWake().?;
+    try testing.expectEqual(TestPutOff.Live.AnimationWake.Kind.draw, wake.kind);
+    try testing.expectEqual(TestPutOff.Live.draw_interval_ms, wake.delay_ms);
+    r.frame_put_off = false;
+    try testing.expect(r.animationWake() == null);
 }
