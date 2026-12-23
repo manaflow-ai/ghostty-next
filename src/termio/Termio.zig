@@ -207,10 +207,10 @@ const PendingScroll = struct {
     /// The last move to an absolute place (top, bottom, a row), if any.
     base: ?terminalpkg.Terminal.ScrollViewport = null,
 
-    /// The moves start at the row the old terminal showed first, also when it
-    /// followed the active area, whose top is another row at another height
-    /// (`scrollFromAnchorLocked`).
-    from_anchor: bool = false,
+    /// The moves start this many rows below the anchor, the row the old
+    /// terminal showed first (`scrollFromAnchorLocked`), not at the kept
+    /// place.
+    from_anchor: ?i64 = null,
 
     /// The relative moves after `base`, in order: row moves (`.delta`)
     /// and prompt jumps (`.delta_prompt`, Ghostty 1.4). Neighbors of one
@@ -254,10 +254,31 @@ const PendingScroll = struct {
             },
             else => {
                 self.base = scroll;
-                self.from_anchor = false;
+                self.from_anchor = null;
                 self.len = 0;
             },
         }
+    }
+
+    /// The place the moves start at, null to follow the active area: `keep`,
+    /// or the row `from_anchor` names. A null `anchor` is the active area of
+    /// a terminal with `total` rows, `rows` of them on screen. With more rows
+    /// on screen than before, an anchor at the old active area's top is below
+    /// the new one's: no viewport can start there, but a row above it can.
+    fn start(
+        self: PendingScroll,
+        keep: ?ViewportKeep,
+        anchor: ?ViewportKeep,
+        total: usize,
+        rows: usize,
+    ) ?ViewportKeep {
+        const offset = self.from_anchor orelse return keep;
+        const from: ViewportKeep = anchor orelse .{ .row = total -| rows, .from_bottom = rows };
+        const row: i64 = @intCast(from.row);
+        const down = @max(offset, -row);
+        const from_bottom = @as(i64, @intCast(from.from_bottom)) -| down;
+        if (from_bottom <= @as(i64, @intCast(rows))) return null;
+        return .{ .row = @intCast(row + down), .from_bottom = @intCast(from_bottom) };
     }
 
     fn apply(self: PendingScroll, t: *terminalpkg.Terminal) void {
@@ -1505,8 +1526,9 @@ pub fn restoreSnapshotLocalHistory(
             self.local_restore_scroll = null;
             if (!live_changed) {
                 const was = &old.screens.get(.primary).?.pages;
-                const start = if (pending.from_anchor) anchor else keep;
-                self.viewport_keep = pending.adjust(start, was.scrollbar().total, was.rows);
+                const total = was.scrollbar().total;
+                const start = pending.start(keep, anchor, total, was.rows);
+                self.viewport_keep = pending.adjust(start, total, was.rows);
                 self.placeKeptViewportLocked();
             }
             // A row number from the old terminal waits for that history too.
@@ -1618,11 +1640,11 @@ pub fn restoreSnapshotLocalHistory(
         const pending = self.local_restore_scroll orelse PendingScroll{};
         self.local_restore_scroll = null;
         const primary = self.terminal.screens.get(.primary).?;
-        if (if (pending.from_anchor) anchor else keep) |start| primary.scroll(.{ .row = start.row });
+        const bar = primary.pages.scrollbar();
+        if (pending.start(keep, anchor, bar.total, bar.len)) |start| primary.scroll(.{ .row = start.row });
         // A row number from the old terminal is followed from the row it
         // showed first, and one from the READY terminal, which is the newest
         // rows of this one, from the active area.
-        const bar = primary.pages.scrollbar();
         const last = bar.total - bar.len;
         const anchor_row = if (anchor) |a| a.row else last;
         self.restored_anchor = rowName(&primary.pages, anchor_row);
@@ -2292,23 +2314,22 @@ pub fn scrollToRowLocked(self: *Termio, row: u64, dropped: u64) terminalpkg.Scro
 /// terminal was restored at (`PastRows`). Caller must hold
 /// `renderer_state.mutex`.
 fn scrollFromAnchorLocked(self: *Termio, offset: i64) void {
-    const delta: isize = @intCast(offset);
-
     // Between the swaps of a local history restore: the move is made on the
-    // restored terminal, from the anchor. It goes to one row, so no move
-    // before it counts.
+    // restored terminal. It goes to one row, so no move before it counts. The
+    // READY terminal need not have that row: it goes near it, and no frame
+    // shows that (as for every move, `scrollViewportLocked`).
     if (self.local_restore_scroll) |*pending| {
-        pending.* = .{ .from_anchor = true };
+        pending.* = .{ .from_anchor = offset };
+        self.renderer_state.hold_frames = true;
         self.terminal.scrollViewport(.bottom);
-        self.scrollViewportLocked(.{ .delta = delta });
+        self.terminal.scrollViewport(.{ .delta = @intCast(offset) });
         return;
     }
 
     // The row may not have come in yet: it is the place that is kept now.
     if (self.arriving) |arriving| {
-        var move: PendingScroll = .{};
-        move.add(.{ .delta = delta });
-        self.viewport_keep = move.adjust(arriving.keep, arriving.total, arriving.rows);
+        const move: PendingScroll = .{ .from_anchor = offset };
+        self.viewport_keep = move.start(null, arriving.keep, arriving.total, arriving.rows);
         if (self.viewport_keep) |*keep| {
             // Output since the restore is below that terminal's last row.
             const pages = &self.terminal.screens.get(.primary).?.pages;
