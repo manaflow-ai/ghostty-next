@@ -814,9 +814,11 @@ typedef struct {
   // Frames that found every buffer of the swap chain in use (the GPU draws
   // into it, the layer shows it, it waits to be shown, or the system still
   // reads it) and waited for one, at most 4 ms. Of those: frames put off to
-  // the next display refresh, and frames drawn all the same into a buffer
-  // the screen may still have shown (never the one the layer shows), because
-  // the main thread drew them or they were put off for 100 ms.
+  // the next display refresh, and frames that got a new buffer in place of
+  // one that stayed in use, because the main thread drew them or no other
+  // frame was on its way for 50 ms. A replaced buffer is freed once its last
+  // use ends; with three of those left, the frame is drawn into a buffer that
+  // is still in use after 100 ms, never the one the layer shows.
   uint64_t renderer_buffer_waits;
   uint64_t renderer_frames_put_off;
   uint64_t renderer_overdue_draws;
@@ -2162,6 +2164,10 @@ GHOSTTY_API bool ghostty_surface_binding_action(ghostty_surface_t, const char*, 
 // been removed (both from one ghostty_action_scrollbar_s) is its top row,
 // whatever was removed since: the `scroll_to_row` binding action takes the
 // number the row has now, which a caller cannot know while output arrives.
+// A number from before a snapshot restore holds too: the row is found by its
+// distance from the row the viewport showed, which the restore keeps (at
+// another column count the rows wrap anew, so it is the row that many rows
+// away). With its history still to come, the viewport goes there as it comes.
 // A row that is gone: the oldest row held. A row at or below the active
 // area's top, and UINT64_MAX: the active area, which the viewport then
 // follows. Both are one step under the terminal lock. Returns the scrollbar
