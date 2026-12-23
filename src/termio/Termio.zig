@@ -1232,6 +1232,11 @@ fn swapTerminalLocked(
 ) terminalpkg.Terminal {
     const old = self.terminal;
     self.terminal = new;
+    // The restored history is numbered anew: a row number read from the old
+    // terminal's scrollbar names no row of it (`Scrollbar.dropped`).
+    self.terminal.screens.get(.primary).?.pages.continueDropped(
+        &old.screens.get(.primary).?.pages,
+    );
     // Surface configuration, not owner state: the restored terminal keeps
     // this surface's prompt clear policy.
     self.terminal.flags.prompt_redraw_waits_for_shell = old.flags.prompt_redraw_waits_for_shell;
@@ -2095,6 +2100,24 @@ pub fn scrollViewportLocked(
         self.renderer_state.hold_frames = true;
     }
     self.terminal.scrollViewport(scroll);
+}
+
+/// `Surface.scrollToRow`: the viewport goes to the row that had number `row`
+/// when `dropped` rows had been removed from the top. Caller must hold
+/// `renderer_state.mutex`.
+pub fn scrollToRowLocked(self: *Termio, row: u64, dropped: u64) terminalpkg.Scrollbar {
+    const pages = &self.terminal.screens.active.pages;
+    const target = pages.rowNow(
+        std.math.cast(usize, row) orelse std.math.maxInt(usize),
+        dropped,
+    );
+    // (With no scrollback the first row is the active area's top as well: the
+    // viewport follows, it does not stay on the first row.)
+    self.scrollViewportLocked(if (target >= pages.total_rows - pages.rows)
+        .bottom
+    else
+        .{ .row = target });
+    return pages.scrollbar();
 }
 
 /// Applies a wheel scroll the main thread handed over (``Message.scroll_wheel``)
@@ -5210,6 +5233,119 @@ test "manual: a config scrollback limit change trims the live terminal" {
             const str = try io.terminal.plainString(alloc);
             defer alloc.free(str);
             try testing.expect(std.mem.indexOf(u8, str, "line 5999") != null);
+        }
+    }.run;
+
+    try testManualTermio(true, body);
+}
+
+test "manual: scroll to a row by its number shows that row, whatever output pruned since" {
+    const body = struct {
+        /// The first row of the viewport, as text.
+        fn topRow(io: *Termio) ![]const u8 {
+            const alloc = std.testing.allocator;
+            const text = try testViewportText(&io.terminal);
+            defer alloc.free(text);
+            const end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+            return try alloc.dupe(u8, text[0..end]);
+        }
+
+        fn feed(io: *Termio, from: usize, count: usize) !void {
+            var buf: [64]u8 = undefined;
+            for (from..from + count) |i| {
+                io.processOutput(try std.fmt.bufPrint(&buf, "line {d:0>6}\r\n", .{i}));
+            }
+        }
+
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+            const pages = &io.terminal.screens.get(.primary).?.pages;
+            try testSetScrollbackLimit(io, 1);
+            try feed(io, 0, 5000);
+            try testing.expect(pages.dropped_rows > 0);
+            // Up to the row that prunes the next page.
+            var at: usize = 5000;
+            while (pages.pages.last.?.rows() < pages.pages.last.?.capacity().rows) : (at += 1) try feed(io, at, 1);
+
+            // The last report the host has, and the row a person is at.
+            const held = pages.scrollbar();
+            const row = held.total - held.len - 40;
+            io.scrollViewport(.{ .row = row });
+            const reading = try topRow(io);
+            defer alloc.free(reading);
+
+            // Output prunes a page of rows before the host asks again.
+            while (pages.dropped_rows == held.dropped) : (at += 1) try feed(io, at, 1);
+            const gone: usize = @intCast(pages.dropped_rows - held.dropped);
+            try testing.expect(gone > 40);
+
+            // The number alone is a row `gone` rows further on.
+            io.scrollViewport(.{ .row = row });
+            {
+                const shown = try topRow(io);
+                defer alloc.free(shown);
+                try testing.expect(!std.mem.eql(u8, reading, shown));
+            }
+            // With its count it is the row the person was at.
+            const now = io.scrollToRowLocked(row, held.dropped);
+            {
+                const shown = try topRow(io);
+                defer alloc.free(shown);
+                try testing.expectEqualStrings(reading, shown);
+            }
+            try testing.expectEqual(row - gone, now.offset);
+            try testing.expect(now.eql(pages.scrollbar()));
+
+            // A row that is gone: the oldest row held, and it stays.
+            const oldest = io.scrollToRowLocked(gone / 2, held.dropped);
+            try testing.expectEqual(@as(usize, 0), oldest.offset);
+            try testing.expect(pages.viewport == .top);
+
+            // The newest rows, by name, by a row among them, and by a number
+            // from before the prune that is among them no more.
+            try testing.expectEqual(now.total - now.len, io.scrollToRowLocked(std.math.maxInt(u64), 0).offset);
+            try testing.expect(pages.viewport == .active);
+            _ = io.scrollToRowLocked(row, held.dropped);
+            try testing.expect(pages.viewport == .pin);
+            _ = io.scrollToRowLocked(now.total - now.len, now.dropped);
+            try testing.expect(pages.viewport == .active);
+            _ = io.scrollToRowLocked(held.total - held.len, held.dropped);
+            try testing.expect(pages.viewport == .pin);
+
+            // Erased history (CSI 3 J) leaves only the active area, and the
+            // viewport follows it: also from a row that is gone.
+            io.processOutput("\x1b[3J");
+            _ = io.scrollToRowLocked(row, held.dropped);
+            try testing.expect(pages.viewport == .active);
+        }
+    }.run;
+
+    try testManualTermio(true, body);
+}
+
+test "manual: a snapshot restore and a reset leave no row number of the terminal before them" {
+    const body = struct {
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            var ready: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer ready.deinit();
+            var buf: [64]u8 = undefined;
+            for (0..300) |i| {
+                io.processOutput(try std.fmt.bufPrint(&buf, "line {d}\r\n", .{i}));
+            }
+            try io.encodeSnapshot(&ready.writer, .ready);
+
+            const before = io.terminal.screens.get(.primary).?.pages.scrollbar();
+            try io.restoreSnapshot(ready.written(), .ready);
+            const restored = io.terminal.screens.get(.primary).?.pages.scrollbar();
+            try testing.expectEqual(before.dropped + before.total, restored.dropped);
+
+            // What ESC c does to the terminal; its handler also messages the
+            // surface, which this test has none of.
+            io.terminal.fullReset();
+            const reset = io.terminal.screens.get(.primary).?.pages.scrollbar();
+            try testing.expectEqual(restored.dropped + restored.total, reset.dropped);
         }
     }.run;
 

@@ -1237,9 +1237,21 @@ typedef struct {
 
 // terminal.Scrollbar
 typedef struct {
+  // Rows of the screen, its scrollback included.
   uint64_t total;
+  // The viewport's top row (0 = the oldest row held).
   uint64_t offset;
+  // The viewport's rows.
   uint64_t len;
+  // Rows removed from the top so far: pruned to keep within the scrollback
+  // limits, erased (CSI 3 J), or all of them (a reset, a snapshot restore).
+  // It only goes up, and a rise of n moves the number of every row that is
+  // left down by n. Two changes of the row numbers are not in it: a change of
+  // the column count (the rows are numbered anew) and the older rows that a
+  // snapshot's HISTORY phase puts back above the first. A screen without
+  // scrollback (the alternate screen) reports 0, and the primary screen its
+  // own count again after it.
+  uint64_t dropped;
 } ghostty_action_scrollbar_s;
 
 // apprt.Action.Key
@@ -2137,6 +2149,19 @@ GHOSTTY_API void ghostty_surface_split_resize(ghostty_surface_t,
                                                  uint16_t);
 GHOSTTY_API void ghostty_surface_split_equalize(ghostty_surface_t);
 GHOSTTY_API bool ghostty_surface_binding_action(ghostty_surface_t, const char*, uintptr_t);
+// Moves the viewport so the row that had number `row` when `dropped` rows had
+// been removed (both from one ghostty_action_scrollbar_s) is its top row,
+// whatever was removed since: the `scroll_to_row` binding action takes the
+// number the row has now, which a caller cannot know while output arrives.
+// A row that is gone: the oldest row held. A row at or below the active
+// area's top, and UINT64_MAX: the active area, which the viewport then
+// follows. Both are one step under the terminal lock. Returns the scrollbar
+// as it is after the move, ahead of the GHOSTTY_ACTION_SCROLLBAR that the
+// next frame reports. The frame is drawn asynchronously. Main thread, never
+// from io_write_cb (it takes the terminal lock).
+GHOSTTY_API ghostty_action_scrollbar_s ghostty_surface_scroll_to_row(ghostty_surface_t,
+                                                                     uint64_t row,
+                                                                     uint64_t dropped);
 GHOSTTY_API void ghostty_surface_complete_clipboard_request(
     ghostty_surface_t,
     const ghostty_clipboard_complete_s*,

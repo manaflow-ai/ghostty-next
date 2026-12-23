@@ -1894,6 +1894,23 @@ fn updateRendererHealth(self: *Surface, health: rendererpkg.Health) void {
     };
 }
 
+/// Moves the viewport to the row that had number `row` when `dropped` rows had
+/// been removed from the top (`terminal.Scrollbar.dropped`), and returns the
+/// scrollbar as it is then. The row is found and the viewport moved in one
+/// hold of the terminal lock, so output parsed meanwhile cannot make `row`
+/// another row. See ghostty_surface_scroll_to_row.
+pub fn scrollToRow(self: *Surface, row: u64, dropped: u64) terminal.Scrollbar {
+    const scrollbar = scrollbar: {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        break :scrollbar self.io.scrollToRowLocked(row, dropped);
+    };
+    self.queueRender() catch |err| {
+        log.warn("failed to queue a render after a scroll err={}", .{err});
+    };
+    return scrollbar;
+}
+
 /// Called when the scrollbar state changes.
 fn updateScrollbar(self: *Surface, scrollbar: terminal.Scrollbar) void {
     _ = self.rt_app.performAction(

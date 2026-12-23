@@ -2966,6 +2966,16 @@ pub const CAPI = struct {
         };
     }
 
+    /// Move the viewport to a row by the number it had when `dropped` rows
+    /// had been removed from the top. See ghostty.h.
+    export fn ghostty_surface_scroll_to_row(
+        surface: *Surface,
+        row: u64,
+        dropped: u64,
+    ) terminal.Scrollbar.C {
+        return surface.core_surface.scrollToRow(row, dropped).cval();
+    }
+
     /// Complete a clipboard read request started via the read callback
     /// with the representations that could be served and, if requested,
     /// the listing of available MIME types. All memory is borrowed for

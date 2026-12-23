@@ -477,6 +477,26 @@ history_truncated: bool = false,
 /// specifically for scrollbar information so we can have the total size.
 total_rows: usize,
 
+/// The rows removed from the top since this list was created. A row's index
+/// goes down as rows above it are removed, but its index plus this count
+/// stays the same, so that sum names one row for as long as the row exists
+/// (`rowNow`). It only ever goes up. By place:
+///
+///   - counted: history pruned to keep within `limits` (`grow`,
+///     `Limits.enforce`), history erased (`eraseHistory`, CSI 3 J), and
+///     `reset`, which removes every row.
+///   - not counted, because no row above another one goes: rows trimmed or
+///     erased at the bottom (`resize`, `eraseActive`), and a column change.
+///     A reflow counts the rows anew, so a number from before it names no
+///     row; what is pruned after it is counted.
+///   - rows added above the first (`PageAllocation.finalize`,
+///     `prependHistoryFrom`: a snapshot restore's older history) do not
+///     lower it, though they move every index up. A number from before them
+///     names another row after them.
+///   - a list that takes over from another one, or a `clone`, counts for
+///     itself (`continueDropped`).
+dropped_rows: u64 = 0,
+
 /// The list of tracked pins. These are kept up to date automatically.
 tracked_pins: PinSet,
 
@@ -1007,6 +1027,9 @@ pub fn reset(self: *PageList) void {
 
     // Reset discards all scrollback: nothing is missing from it.
     self.history_truncated = false;
+
+    // Every row goes, the active ones too.
+    self.dropped_rows += self.total_rows;
 
     // Reset discards all scrollback, so there is nothing left to compress.
     self.page_compression.reset();
@@ -4305,6 +4328,11 @@ pub const Scrollbar = struct {
     /// The length of the visible area. This is including the offset row.
     len: usize,
 
+    /// The rows removed from the top so far (`PageList.dropped_rows`): the
+    /// row at index `i` here is the row at index `i - n` once this is `n`
+    /// higher. Always 0 without scrollback (the alternate screen).
+    dropped: u64 = 0,
+
     /// A zero-sized scrollable region.
     pub const zero: Scrollbar = .{
         .total = 0,
@@ -4317,6 +4345,7 @@ pub const Scrollbar = struct {
         total: u64,
         offset: u64,
         len: u64,
+        dropped: u64,
     };
 
     pub fn cval(self: Scrollbar) C {
@@ -4324,6 +4353,7 @@ pub const Scrollbar = struct {
             .total = @intCast(self.total),
             .offset = @intCast(self.offset),
             .len = @intCast(self.len),
+            .dropped = self.dropped,
         };
     }
 
@@ -4331,7 +4361,8 @@ pub const Scrollbar = struct {
     pub fn eql(self: Scrollbar, other: Scrollbar) bool {
         return self.total == other.total and
             self.offset == other.offset and
-            self.len == other.len;
+            self.len == other.len and
+            self.dropped == other.dropped;
     }
 };
 
@@ -4358,7 +4389,28 @@ pub fn scrollbar(self: *PageList) Scrollbar {
         .total = self.total_rows,
         .offset = self.viewportRowOffset(),
         .len = self.rows, // Length is always rows
+        .dropped = self.dropped_rows,
     };
+}
+
+/// The index now of the row that had index `row` when `dropped` rows had been
+/// removed from the top (`Scrollbar.dropped`): 0 when that row is gone. The
+/// result can be past the last row. A `dropped` that is ahead of this list's
+/// (a count of another list) says nothing, and `row` stays as it is.
+pub fn rowNow(self: *const PageList, row: usize, dropped: u64) usize {
+    const since = std.math.cast(usize, self.dropped_rows -| dropped) orelse
+        std.math.maxInt(usize);
+    return row -| since;
+}
+
+/// This list takes over from `old` (a snapshot restore's screen from the
+/// live one's): none of the rows `old` had keeps its number here, so they
+/// count as removed, and the count a reader of `old` holds stays behind.
+pub fn continueDropped(self: *PageList, old: *const PageList) void {
+    self.dropped_rows = @max(
+        self.dropped_rows,
+        old.dropped_rows + old.total_rows,
+    );
 }
 
 /// Returns the offset of the current viewport from the top of the
@@ -4552,6 +4604,7 @@ pub fn grow(self: *PageList) Allocator.Error!?*List.Node {
             break :prune;
         }
         self.history_truncated = true;
+        self.dropped_rows += first.rows();
 
         // If we have a pin viewport cache then we need to update it.
         if (self.viewport == .pin) viewport: {
@@ -6793,6 +6846,7 @@ fn eraseRows(
 
     // Update our total row count
     self.total_rows -= erased;
+    if (discard) self.dropped_rows += erased;
 
     // No history is left, so none of it is missing.
     if (self.total_rows <= self.rows) self.history_truncated = false;
@@ -8275,6 +8329,7 @@ const Limits = struct {
             // by paths that already adjusted total_rows.
             pagelist.erasePage(first, mode);
             pagelist.total_rows -= first_rows;
+            pagelist.dropped_rows += first_rows;
             removed += first_rows;
             pagelist.history_truncated = true;
         }
@@ -13043,7 +13098,111 @@ test "PageList eraseRows invalidates viewport offset cache" {
         .total = s.total_rows,
         .offset = pin_y - rows_to_erase,
         .len = s.rows,
+        .dropped = rows_to_erase,
     }, s.scrollbar());
+}
+
+/// The number of the row a pin is on: the same for as long as the row
+/// exists (`PageList.dropped_rows`).
+fn testRowNumber(s: *const PageList, p: *const Pin) !u64 {
+    return s.dropped_rows + s.pointFromPin(.screen, p.*).?.screen.y;
+}
+
+test "PageList dropped rows: a row keeps its number over every removal above it" {
+    const testing = std.testing;
+    const page_rows: usize = initialCapacity(80).rows;
+
+    var s = try init(testing.allocator, .{
+        .cols = 80,
+        .rows = 24,
+        .max_size = 4 * PagePool.item_size,
+    });
+    defer s.deinit();
+    try s.growRows(3 * page_rows);
+    try testing.expectEqual(@as(u64, 0), s.scrollbar().dropped);
+
+    const p = try s.trackPin(s.pin(.{ .screen = .{ .y = @intCast(3 * page_rows) } }).?);
+    defer s.untrackPin(p);
+    const number = try testRowNumber(&s, p);
+    const held = s.scrollbar();
+
+    // The byte limit: `grow` prunes the first page for a new one.
+    while (s.dropped_rows == 0) _ = try s.grow();
+    try testing.expectEqual(@as(u64, page_rows), s.dropped_rows);
+    try testing.expectEqual(number, try testRowNumber(&s, p));
+    try testing.expect(!held.eql(s.scrollbar()));
+
+    // A number held from before the prune finds the row; the bare index
+    // is another row now.
+    const y = s.pointFromPin(.screen, p.*).?.screen.y;
+    try testing.expectEqual(@as(usize, y), s.rowNow(3 * page_rows, held.dropped));
+    try testing.expect(y != 3 * page_rows);
+    // A row that went with the page: the first row held.
+    try testing.expectEqual(@as(usize, 0), s.rowNow(page_rows - 1, held.dropped));
+
+    // Part of the history erased.
+    s.eraseHistory(.{ .history = .{ .y = 9 } });
+    try testing.expectEqual(@as(u64, page_rows + 10), s.dropped_rows);
+    try testing.expectEqual(number, try testRowNumber(&s, p));
+
+    // The line limit: `Limits.enforce`, at once and as rows arrive.
+    s.setMaxLines(page_rows + page_rows / 2);
+    const lowered = s.dropped_rows;
+    try testing.expect(lowered > page_rows + 10);
+    try testing.expect(!p.garbage);
+    try testing.expectEqual(number, try testRowNumber(&s, p));
+    while (s.dropped_rows == lowered) _ = try s.grow();
+    try testing.expectEqual(lowered + page_rows, s.dropped_rows);
+
+    // All of the history erased, then all of the rows.
+    const before_erase = s.dropped_rows + s.total_rows;
+    s.eraseHistory(null);
+    try testing.expectEqual(before_erase, s.dropped_rows + s.total_rows);
+    try testing.expectEqual(@as(usize, s.rows), s.total_rows);
+    s.reset();
+    try testing.expectEqual(before_erase, s.dropped_rows);
+}
+
+test "PageList dropped rows: rows that go at the bottom and a reflow are none" {
+    const testing = std.testing;
+
+    var s = try init(testing.allocator, .{ .cols = 80, .rows = 24, .max_size = null });
+    defer s.deinit();
+    try s.growRows(500);
+
+    // Trailing blank rows trimmed for a shorter grid.
+    try s.resize(.{ .rows = 10, .reflow = false });
+    try testing.expectEqual(@as(u64, 0), s.dropped_rows);
+    try s.resize(.{ .cols = 40, .reflow = true });
+    try testing.expectEqual(@as(u64, 0), s.dropped_rows);
+    s.eraseActive(3);
+    try testing.expectEqual(@as(u64, 0), s.dropped_rows);
+}
+
+test "PageList dropped rows: a list without scrollback reports none, and one that takes over goes on" {
+    const testing = std.testing;
+
+    // The alternate screen: a count that rose with every line would report a
+    // new scrollbar with every frame.
+    var alt = try init(testing.allocator, .{ .cols = 80, .rows = 24, .max_size = 0 });
+    defer alt.deinit();
+    try alt.growRows(3 * @as(usize, initialCapacity(80).rows));
+    alt.eraseHistory(null);
+    try testing.expect(alt.dropped_rows > 0);
+    try testing.expectEqual(@as(u64, 0), alt.scrollbar().dropped);
+
+    var old = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer old.deinit();
+    try old.growRows(100);
+    old.eraseHistory(.{ .history = .{ .y = 29 } });
+    const number = old.dropped_rows + old.total_rows - 1;
+
+    var new = try init(testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer new.deinit();
+    try new.growRows(100);
+    new.continueDropped(&old);
+    // The first number past the old list's last row.
+    try testing.expectEqual(number + 1, new.dropped_rows);
 }
 
 test "PageList eraseRow invalidates viewport offset cache" {

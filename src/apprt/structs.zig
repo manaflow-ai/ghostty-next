@@ -460,6 +460,18 @@ test "ghostty.h history digest length and version" {
     );
 }
 
+test "ghostty.h scrollbar" {
+    const testing = std.testing;
+    const c = @import("ghostty-h");
+    const T = c.ghostty_action_scrollbar_s;
+    const S = terminal.Scrollbar.C;
+    try testing.expectEqual(@offsetOf(S, "total"), @offsetOf(T, "total"));
+    try testing.expectEqual(@offsetOf(S, "offset"), @offsetOf(T, "offset"));
+    try testing.expectEqual(@offsetOf(S, "len"), @offsetOf(T, "len"));
+    try testing.expectEqual(@offsetOf(S, "dropped"), @offsetOf(T, "dropped"));
+    try testing.expectEqual(@sizeOf(S), @sizeOf(T));
+}
+
 test "ghostty.h surface grid" {
     const testing = std.testing;
     const c = @import("ghostty-h");
