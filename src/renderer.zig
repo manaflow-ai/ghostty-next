@@ -71,6 +71,8 @@ test {
     _ = @import("renderer/mailbox.zig");
     _ = @import("renderer/ReflowPreview.zig");
     _ = @import("renderer/cell_bg_alpha.zig");
+    _ = @import("renderer/swap_slots.zig");
+    _ = @import("renderer/generic.zig");
 
     // The host-sized macOS present paths (Core Animation and IOSurface, no GPU).
     if (comptime @import("builtin").os.tag == .macos) {

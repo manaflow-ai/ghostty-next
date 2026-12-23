@@ -128,6 +128,11 @@ jobs:
             -Dtest-filter="OSC 7501" \
             -Dtest-filter="reflow preview: " \
             -Dtest-filter="cell bg alpha: " \
+            -Dtest-filter="swap slots: " \
+            -Dtest-filter="swap chain: " \
+            -Dtest-filter="host present: " \
+            -Dtest-filter="present callback: " \
+            -Dtest-filter="renderer thread: " \
             -Dtest-filter="Terminal: overwriting a wrapped wide char" \
             -Dtest-filter="Terminal: print wide char" \
             --summary all

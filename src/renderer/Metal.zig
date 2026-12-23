@@ -14,6 +14,7 @@ const configpkg = @import("../config.zig");
 const rendererpkg = @import("../renderer.zig");
 const Renderer = rendererpkg.GenericRenderer(Metal);
 const shadertoy = @import("shadertoy.zig");
+const swap_slots = @import("swap_slots.zig");
 const global = @import("../global.zig");
 const IOSurface = macos.iosurface.IOSurface;
 
@@ -89,8 +90,9 @@ host_size_set_at: ?std.Io.Timestamp = null,
 embedder_presents: std.atomic.Value(bool) = .init(false),
 
 /// Numbers presented frames in completion order, so a frame the main thread
-/// presents late never replaces a newer one presented off main. GPU
-/// completion thread.
+/// presents late never replaces a newer one presented off main or drawn by
+/// the main thread. GPU completion thread, and the main thread for the
+/// frames it draws.
 present_seq: std.atomic.Value(u64) = .init(0),
 
 /// Frames drawn by the display pass on the main thread (the fallback) and
@@ -128,7 +130,9 @@ const FreshFrame = struct {
     /// present takes the kept frame (a host size set back to the shown size).
     shown_generation: std.atomic.Value(u64) = .init(0),
     mutex: std.Io.Mutex = .init,
-    /// Retained; null after a take or before the first fresh frame.
+    /// Retained and marked in use (`IOSurface.retainInUse`), so the renderer
+    /// draws no other frame into it (`targetUse`); null after a take or
+    /// before the first fresh frame.
     surface: ?*IOSurface = null,
     /// The present sequence number (`Metal.present_seq`) of `surface`.
     surface_seq: u64 = 0,
@@ -139,8 +143,8 @@ const FreshFrame = struct {
     seq: std.atomic.Value(u32) = .init(0),
 };
 
-/// A fresh frame taken for a present (`takeFresh`): retained, the caller
-/// releases `surface`.
+/// A fresh frame taken for a present (`takeFresh`): retained and marked in
+/// use, the caller calls `surface.releaseInUse()`.
 const TakenFrame = struct {
     surface: *IOSurface,
     /// Its present sequence number (`Metal.present_seq`).
@@ -240,7 +244,7 @@ pub fn init(
 
 pub fn deinit(self: *Metal) void {
     self.queue.release();
-    if (self.fresh.surface) |surface| surface.release();
+    if (self.fresh.surface) |surface| surface.releaseInUse();
 
     // The MTLDevice is app-scoped and destroyed
     // by the render device, not by us.
@@ -474,10 +478,10 @@ pub fn initTarget(self: *const Metal, width: usize, height: usize) !Target {
 
 /// Present the provided target.
 pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
+    const seq = self.present_seq.fetchAdd(1, .monotonic) + 1;
     if (sync) {
-        self.layer.setSurfaceSync(target.surface);
+        self.layer.setSurfaceDrawn(target.surface, seq);
     } else {
-        const seq = self.present_seq.fetchAdd(1, .monotonic) + 1;
         var published = false;
         if (comptime builtin.os.tag == .macos) {
             if (target.cells_fresh and self.fresh.armed.load(.acquire) and
@@ -510,6 +514,23 @@ pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
         _ = self.counters.main_presents.fetchAdd(1, .monotonic);
         try self.layer.setSurface(target.surface, seq);
     }
+}
+
+/// What the screen does with `target`, for the swap chain: the frame the layer
+/// shows is never drawn into, and one that is handed over (a main-queue block
+/// or an embedder's present has yet to show it: `IOSurface.retainInUse`), that
+/// the layer's last change replaced, or that the system still reads only when
+/// a draw is overdue. Takes no lock (`IOSurfaceLayer.showing`). Renderer
+/// thread, or the main thread for a sync draw.
+pub fn targetUse(self: *const Metal, target: *const Target) swap_slots.Use {
+    // In this order: a frame's mark goes away only after the layer recorded
+    // it as shown, so one of the two always tells.
+    const in_use = target.surface.isInUse();
+    return switch (self.layer.showing(target.surface)) {
+        .now => .shown,
+        .before => .busy,
+        .no => if (in_use) .busy else .free,
+    };
 }
 
 /// While the embedder presents host sizes: whether the embedder shows
@@ -551,14 +572,14 @@ fn publishFresh(self: *Metal, surface: *IOSurface, seq: u64, program: bool) void
         self.fresh.mutex.lockUncancelable(io);
         defer self.fresh.mutex.unlock(io);
         if (self.fresh.surface != null and seq <= self.fresh.surface_seq) return;
-        surface.retain();
+        surface.retainInUse();
         const old = self.fresh.surface;
         self.fresh.surface = surface;
         self.fresh.surface_seq = seq;
         self.fresh.surface_program = program;
         break :old old;
     };
-    if (old) |o| o.release();
+    if (old) |o| o.releaseInUse();
     _ = self.fresh.seq.fetchAdd(1, .release);
     io.futexWake(u32, &self.fresh.seq.raw, std.math.maxInt(u32));
 }
@@ -573,11 +594,11 @@ fn dropFresh(self: *Metal) void {
         self.fresh.surface = null;
         break :old old;
     };
-    if (old) |o| o.release();
+    if (old) |o| o.releaseInUse();
 }
 
-/// The fresh frame if it has `width` x `height` pixels (retained; the caller
-/// releases it). A fresh frame of another size stays for its own pass.
+/// The fresh frame if it has `width` x `height` pixels (the caller releases
+/// it, `TakenFrame`). A fresh frame of another size stays for its own pass.
 fn takeFresh(self: *Metal, width: usize, height: usize) ?TakenFrame {
     const io = global.io();
     self.fresh.mutex.lockUncancelable(io);
@@ -609,7 +630,7 @@ fn hasFresh(self: *Metal, width: usize, height: usize) ?FreshKind {
 /// whether it did. Main thread.
 fn presentFresh(self: *Metal, width: usize, height: usize) bool {
     const taken = self.takeFresh(width, height) orelse return false;
-    defer taken.surface.release();
+    defer taken.surface.releaseInUse();
     if (!self.layer.setSurfacePresented(taken.surface, taken.seq)) {
         // Not shown (the layer shows a newer frame): the next frame of this
         // size publishes for the next present.
@@ -651,7 +672,7 @@ pub fn presentHostSizedWait(self: *Metal, wait: bool) bool {
     const shown_surface: *IOSurface = @ptrCast(shown);
     if (shown_surface.getWidth() == width and shown_surface.getHeight() == height) {
         // The renderer thread's frame at this size already landed.
-        if (self.takeFresh(width, height)) |taken| taken.surface.release();
+        if (self.takeFresh(width, height)) |taken| taken.surface.releaseInUse();
         return true;
     }
 
@@ -660,7 +681,7 @@ pub fn presentHostSizedWait(self: *Metal, wait: bool) bool {
     while (true) {
         const seq = self.fresh.seq.load(.acquire);
         if (self.takeFresh(width, height)) |taken| {
-            defer taken.surface.release();
+            defer taken.surface.releaseInUse();
             self.layer.setSurfaceSync(taken.surface);
             _ = self.counters.fresh_presents.fetchAdd(1, .monotonic);
             return true;
@@ -708,7 +729,7 @@ pub fn hostFrame(self: *Metal, show: bool) apprt.HostFrame {
         // bounds the embedder had set, or an earlier present): a kept fresh
         // frame is not newer, and no frame needs to publish until the next
         // size (frames at this size go off main).
-        if (self.takeFresh(width, height)) |taken| taken.surface.release();
+        if (self.takeFresh(width, height)) |taken| taken.surface.releaseInUse();
         self.fresh.armed.store(false, .release);
         return .shown;
     }
@@ -1794,4 +1815,182 @@ test "host present: the old present calls follow the embedder's ordered present"
     try metal.layer.setSurface(stale, 1);
     const contents = metal.layer.layer.getProperty(?*anyopaque, "contents");
     try testing.expectEqual(@as(?*anyopaque, @ptrCast(fresh)), contents);
+}
+
+/// Runs the blocks that wait on the main queue. Main thread.
+fn testDrainMain() void {
+    const date = objc.getClass("NSDate").?.msgSend(objc.Object, "dateWithTimeIntervalSinceNow:", .{@as(f64, 0.02)});
+    const loop = objc.getClass("NSRunLoop").?.msgSend(objc.Object, "mainRunLoop", .{});
+    loop.msgSend(void, "runUntilDate:", .{date.value});
+}
+
+/// The GPU completion thread's present of `target`, from a thread of its own.
+fn testPresentOffMain(metal: *Metal, target: Target) !void {
+    const Completion = struct {
+        fn run(m: *Metal, t: Target) void {
+            const pool = objc.AutoreleasePool.init();
+            defer pool.deinit();
+            m.present(t, false) catch {};
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Completion.run, .{ metal, target });
+    thread.join();
+}
+
+test "swap chain: the shown frame is never drawn into, and the one it replaced only once the next is shown" {
+    const testing = std.testing;
+    try testing.expect(testIsMainThread());
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    const device = testDevice();
+    var metal = try testMetal(&device);
+    defer testDeinit(&metal);
+    const a = try testSurface(80, 60);
+    defer a.release();
+    const b = try testSurface(80, 60);
+    defer b.release();
+    const c = try testSurface(80, 60);
+    defer c.release();
+    const target_a = testTarget(&metal, a);
+    const target_b = testTarget(&metal, b);
+    const target_c = testTarget(&metal, c);
+
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&target_a));
+    try metal.present(target_a, true);
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&target_a));
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&target_b));
+
+    try metal.present(target_b, true);
+    // The screen shows it until this change is committed and drawn.
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&target_a));
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&target_b));
+
+    try metal.present(target_c, true);
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&target_a));
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&target_b));
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&target_c));
+
+    // Something else reads it (the system, for the screen).
+    a.retainInUse();
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&target_a));
+    a.releaseInUse();
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&target_a));
+}
+
+test "swap chain: a frame that waits for the main thread is busy until it is shown" {
+    const testing = std.testing;
+    try testing.expect(testIsMainThread());
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    const device = testDevice();
+    var metal = try testMetal(&device);
+    defer testDeinit(&metal);
+    const shown = try testSurface(80, 60);
+    defer shown.release();
+    const waiting = try testSurface(80, 60);
+    defer waiting.release();
+    const dropped = try testSurface(100, 60);
+    defer dropped.release();
+    metal.layer.layer.setProperty("contentsScale", @as(f64, 1));
+    metal.layer.layer.setProperty("bounds", graphics.Rect{
+        .origin = .{ .x = 0, .y = 0 },
+        .size = .{ .width = 80, .height = 60 },
+    });
+    metal.layer.setSurfaceSync(shown);
+
+    // The iPhone's path: the frame completed, the main thread is busy.
+    const target = testTarget(&metal, waiting);
+    const wrong_size = testTarget(&metal, dropped);
+    try testPresentOffMain(&metal, target);
+    try testPresentOffMain(&metal, wrong_size);
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&target));
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&wrong_size));
+
+    testDrainMain();
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&target));
+    // A frame the main thread dropped is not waited for.
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&wrong_size));
+}
+
+test "swap chain: an older frame that waits for the main thread never replaces one the main thread drew" {
+    const testing = std.testing;
+    try testing.expect(testIsMainThread());
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    const device = testDevice();
+    var metal = try testMetal(&device);
+    defer testDeinit(&metal);
+    const older = try testSurface(80, 60);
+    defer older.release();
+    const drawn = try testSurface(80, 60);
+    defer drawn.release();
+    metal.layer.layer.setProperty("contentsScale", @as(f64, 1));
+    metal.layer.layer.setProperty("bounds", graphics.Rect{
+        .origin = .{ .x = 0, .y = 0 },
+        .size = .{ .width = 80, .height = 60 },
+    });
+
+    const older_target = testTarget(&metal, older);
+    const drawn_target = testTarget(&metal, drawn);
+    try testPresentOffMain(&metal, older_target);
+    try metal.present(drawn_target, true);
+    testDrainMain();
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&drawn_target));
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&older_target));
+}
+
+test "swap chain: a frame kept for the embedder's present is busy until it is shown or dropped" {
+    const testing = std.testing;
+    const HostFrame = apprt.HostFrame;
+    try testing.expect(testIsMainThread());
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    const device = testDevice();
+    var metal = try testMetal(&device);
+    defer testDeinit(&metal);
+    const shown = try testSurface(80, 60);
+    defer shown.release();
+    const kept = try testSurface(120, 60);
+    defer kept.release();
+    const stale = try testSurface(140, 60);
+    defer stale.release();
+    metal.layer.setSurfaceSync(shown);
+    metal.setEmbedderPresents(true);
+
+    metal.setHostDrawableSize(true, 120, 60);
+    const kept_target = testTarget(&metal, kept);
+    try metal.present(kept_target, false);
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&kept_target));
+    try testing.expectEqual(HostFrame.presented, metal.hostFrame(true));
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&kept_target));
+
+    metal.setHostDrawableSize(true, 140, 60);
+    const stale_target = testTarget(&metal, stale);
+    try metal.present(stale_target, false);
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&stale_target));
+    metal.setHostDrawableSize(true, 160, 60);
+    try testing.expectEqual(swap_slots.Use.free, metal.targetUse(&stale_target));
+}
+
+test "swap chain: a frame shown off the main thread is recorded as shown" {
+    const testing = std.testing;
+    try testing.expect(testIsMainThread());
+    const pool = objc.AutoreleasePool.init();
+    defer pool.deinit();
+    const device = testDevice();
+    var metal = try testMetal(&device);
+    defer testDeinit(&metal);
+    const shown = try testSurface(80, 60);
+    defer shown.release();
+    const echo = try testSurface(80, 60);
+    defer echo.release();
+    metal.layer.setSurfaceSync(shown);
+    metal.setHostDrawableSize(true, 80, 60);
+
+    const shown_target = testTarget(&metal, shown);
+    const echo_target = testTarget(&metal, echo);
+    try testPresentOffMain(&metal, echo_target);
+    try testing.expectEqual(@as(u64, 1), metal.counters.off_main_presents.load(.monotonic));
+    try testing.expectEqual(swap_slots.Use.busy, metal.targetUse(&shown_target));
+    try testing.expectEqual(swap_slots.Use.shown, metal.targetUse(&echo_target));
 }

@@ -68,6 +68,26 @@ pub const IOSurface = opaque {
         foundation.CFRelease(self);
     }
 
+    /// Retains the surface and marks it in use until `releaseInUse`: whoever
+    /// draws into its surfaces again and again leaves this one alone
+    /// (`isInUse`). Calls nest.
+    pub fn retainInUse(self: *IOSurface) void {
+        foundation.CFRetain(self);
+        c.IOSurfaceIncrementUseCount(@ptrCast(self));
+    }
+
+    /// Undoes one `retainInUse`.
+    pub fn releaseInUse(self: *IOSurface) void {
+        c.IOSurfaceDecrementUseCount(@ptrCast(self));
+        foundation.CFRelease(self);
+    }
+
+    /// Whether any process uses the surface: this one marked it
+    /// (`retainInUse`), or the system shows it.
+    pub fn isInUse(self: *IOSurface) bool {
+        return c.IOSurfaceIsInUse(@ptrCast(self)) != 0;
+    }
+
     pub fn setColorSpace(self: *IOSurface, colorspace: *graphics.ColorSpace) void {
         const serialized_colorspace = graphics.c.CGColorSpaceCopyPropertyList(
             @ptrCast(colorspace),

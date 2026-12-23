@@ -811,6 +811,15 @@ typedef struct {
   uint64_t renderer_compression_timer_fires;
   uint64_t io_wakeups;
   uint64_t io_timer_fires;
+  // Frames that found every buffer of the swap chain in use (the GPU draws
+  // into it, the layer shows it, it waits to be shown, or the system still
+  // reads it) and waited for one, at most 4 ms. Of those: frames put off to
+  // the next display refresh, and frames drawn all the same into a buffer
+  // the screen may still have shown (never the one the layer shows), because
+  // the main thread drew them or they were put off for 100 ms.
+  uint64_t renderer_buffer_waits;
+  uint64_t renderer_frames_put_off;
+  uint64_t renderer_overdue_draws;
 } ghostty_surface_render_counters_s;
 
 // Config types
