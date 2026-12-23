@@ -13193,9 +13193,6 @@ test "PageList dropped rows: rows that go at the bottom and a reflow are none" {
     try testing.expect(s.total_rows < before);
     try testing.expectEqual(@as(u64, 100), s.dropped_rows);
     try testing.expectEqual(number, try testRowNumber(&s, p));
-    s.eraseActive(3);
-    try testing.expectEqual(@as(u64, 100), s.dropped_rows);
-    try testing.expectEqual(number, try testRowNumber(&s, p));
 
     // A reflow drops nothing by itself, and counting goes on after it.
     try s.resize(.{ .cols = 40, .reflow = true });
@@ -13204,6 +13201,14 @@ test "PageList dropped rows: rows that go at the bottom and a reflow are none" {
     s.eraseHistory(.{ .history = .{ .y = 4 } });
     try testing.expectEqual(@as(u64, 105), s.dropped_rows);
     try testing.expectEqual(reflowed, try testRowNumber(&s, p));
+
+    // Rows of the active area, erased for blank ones at the bottom. (Only
+    // with no history: `eraseActive` erases from the start of a page.)
+    s.eraseHistory(null);
+    const history_erased = s.dropped_rows;
+    try testing.expect(history_erased > 105);
+    s.eraseActive(3);
+    try testing.expectEqual(history_erased, s.dropped_rows);
 }
 
 test "PageList dropped rows: a list without scrollback reports none, and one that takes over goes on" {
