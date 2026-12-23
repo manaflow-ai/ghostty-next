@@ -973,6 +973,25 @@ pub fn testDevice() Device {
     return device;
 }
 
+/// The system's GPU, null without one. Loads Metal at runtime: the test
+/// binary does not link it. The caller releases `device`.
+pub fn testGpuDevice() ?Device {
+    const dl = struct {
+        extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
+        extern "c" fn dlsym(handle: *anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+    };
+    const lib = dl.dlopen("/System/Library/Frameworks/Metal.framework/Metal", 1) orelse return null;
+    const create: *const fn () callconv(.c) ?*anyopaque = @ptrCast(@alignCast(
+        dl.dlsym(lib, "MTLCreateSystemDefaultDevice") orelse return null,
+    ));
+    const device = objc.Object.fromId(create() orelse return null);
+    return .{
+        .device = device,
+        .default_storage_mode = if (device.getProperty(bool, "hasUnifiedMemory")) .shared else .managed,
+        .max_texture_size = 16384,
+    };
+}
+
 /// A host-sized Metal API with a real layer and no GPU: the paths under test
 /// touch only the layer, the host size and the fresh frame.
 pub fn testMetal(device: *const Device) !Metal {

@@ -4869,9 +4869,9 @@ test "swap chain: a replaced target is freed once nothing uses it" {
     if (comptime !@hasDecl(Api, "testMetal")) return error.SkipZigTest;
     const pool = @import("objc").AutoreleasePool.init();
     defer pool.deinit();
-    const device = Api.Device.init(testing.allocator, .{}) catch return error.SkipZigTest;
-    defer device.deinit(testing.allocator);
-    var api = try Api.testMetal(device);
+    const device = Api.testGpuDevice() orelse return error.SkipZigTest;
+    defer device.device.release();
+    var api = try Api.testMetal(&device);
     defer Api.testDeinit(&api);
 
     var chain: Live.SwapChain = .{ .frames = undefined };
