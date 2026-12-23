@@ -491,11 +491,16 @@ total_rows: usize,
 ///     row; what is pruned after it is counted.
 ///   - rows added above the first (`PageAllocation.finalize`,
 ///     `prependHistoryFrom`: a snapshot restore's older history) do not
-///     lower it, though they move every index up. A number from before them
-///     names another row after them.
+///     lower it, though they move every index up (`prepended_rows`). A
+///     number from before them names another row after them.
 ///   - a list that takes over from another one, or a `clone`, counts for
 ///     itself (`continueDropped`).
 dropped_rows: u64 = 0,
+
+/// The rows added above the first row since this list was created. An index
+/// plus `dropped_rows` minus this names one row whatever goes or comes above
+/// it (`Termio.restored_anchor`).
+prepended_rows: u64 = 0,
 
 /// The list of tracked pins. These are kept up to date automatically.
 tracked_pins: PinSet,
@@ -4406,6 +4411,8 @@ pub fn rowNow(self: *const PageList, row: usize, dropped: u64) usize {
 /// This list takes over from `old` (a snapshot restore's screen from the
 /// live one's): none of the rows `old` had keeps its number here, so they
 /// count as removed, and the count a reader of `old` holds stays behind.
+/// That tells a number of `old` from one of this list; `PastRows` in termio
+/// finds the row it named.
 pub fn continueDropped(self: *PageList, old: *const PageList) void {
     self.dropped_rows = @max(
         self.dropped_rows,
@@ -5563,6 +5570,7 @@ pub const PageAllocation = struct {
         destination.pages.prepend(node);
         destination.page_size = page_size;
         destination.total_rows = total_rows;
+        destination.prepended_rows += node.rows();
         if (destination.viewport == .pin) {
             if (destination.viewport_pin_row_offset) |*offset| {
                 offset.* += node.rows();
@@ -13170,13 +13178,32 @@ test "PageList dropped rows: rows that go at the bottom and a reflow are none" {
     defer s.deinit();
     try s.growRows(500);
 
-    // Trailing blank rows trimmed for a shorter grid.
+    // Counted first, so "none" below is the count staying, not no count.
+    s.eraseHistory(.{ .history = .{ .y = 99 } });
+    try testing.expectEqual(@as(u64, 100), s.dropped_rows);
+    const p = try s.trackPin(s.pin(.{ .screen = .{ .y = 200 } }).?);
+    defer s.untrackPin(p);
+    const number = try testRowNumber(&s, p);
+    try testing.expectEqual(@as(u64, 300), number);
+
+    // Trailing blank rows trimmed for a shorter grid: fewer rows, and every
+    // row that is left keeps its number.
+    const before = s.total_rows;
     try s.resize(.{ .rows = 10, .reflow = false });
-    try testing.expectEqual(@as(u64, 0), s.dropped_rows);
-    try s.resize(.{ .cols = 40, .reflow = true });
-    try testing.expectEqual(@as(u64, 0), s.dropped_rows);
+    try testing.expect(s.total_rows < before);
+    try testing.expectEqual(@as(u64, 100), s.dropped_rows);
+    try testing.expectEqual(number, try testRowNumber(&s, p));
     s.eraseActive(3);
-    try testing.expectEqual(@as(u64, 0), s.dropped_rows);
+    try testing.expectEqual(@as(u64, 100), s.dropped_rows);
+    try testing.expectEqual(number, try testRowNumber(&s, p));
+
+    // A reflow drops nothing by itself, and counting goes on after it.
+    try s.resize(.{ .cols = 40, .reflow = true });
+    try testing.expectEqual(@as(u64, 100), s.dropped_rows);
+    const reflowed = try testRowNumber(&s, p);
+    s.eraseHistory(.{ .history = .{ .y = 4 } });
+    try testing.expectEqual(@as(u64, 105), s.dropped_rows);
+    try testing.expectEqual(reflowed, try testRowNumber(&s, p));
 }
 
 test "PageList dropped rows: a list without scrollback reports none, and one that takes over goes on" {

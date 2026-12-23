@@ -13,6 +13,7 @@ const EnvMap = std.process.Environ.Map;
 const posix = std.posix;
 const termio = @import("../termio.zig");
 const StreamHandler = @import("stream_handler.zig").StreamHandler;
+const PastRows = @import("past_rows.zig").PastRows;
 const terminalpkg = @import("../terminal/main.zig");
 const global = @import("../global.zig");
 const xev = global.xev;
@@ -115,6 +116,20 @@ viewport_keep: ?ViewportKeep = null,
 /// Read and written under `renderer_state.mutex`.
 local_restore_scroll: ?PendingScroll = null,
 
+/// The terminals that snapshot restores replaced, for a row number read
+/// from one of them (`scrollToRowLocked`). Read and written under
+/// `renderer_state.mutex`, like the two below.
+past_rows: PastRows = .{},
+
+/// The row such a number is followed from: the first row the live terminal
+/// showed when it was restored. Its index plus the rows dropped and minus
+/// the rows added above it, which stays the same (`PageList.prepended_rows`).
+restored_anchor: i64 = 0,
+
+/// The live terminal is a READY whose history is still to come, so the
+/// anchor may not be in it yet; null once the history is in.
+arriving: ?ArrivingHistory = null,
+
 /// Last time the cursor was reset. This is used to prevent message
 /// flooding with cursor resets.
 last_cursor_reset: ?std.Io.Timestamp = null,
@@ -167,11 +182,35 @@ const ViewportKeep = struct {
     placed_active: bool = false,
 };
 
+/// What a row number from before a READY restore is followed from until the
+/// history is in (`arriving`): the kept place (null: the active area), in the
+/// row space of the terminal that was replaced, with its rows.
+const ArrivingHistory = struct {
+    keep: ?ViewportKeep,
+    total: usize,
+    rows: usize,
+
+    /// Rows from the bottom to the kept place.
+    fn fromBottom(self: ArrivingHistory) usize {
+        return if (self.keep) |keep| keep.from_bottom else self.rows;
+    }
+
+    /// Rows from the top to the kept place.
+    fn row(self: ArrivingHistory) usize {
+        return if (self.keep) |keep| keep.row else self.total -| self.rows;
+    }
+};
+
 /// Viewport moves since a local history restore swapped in its READY
 /// terminal (`local_restore_scroll`).
 const PendingScroll = struct {
     /// The last move to an absolute place (top, bottom, a row), if any.
     base: ?terminalpkg.Terminal.ScrollViewport = null,
+
+    /// The moves start at the row the old terminal showed first, also when it
+    /// followed the active area, whose top is another row at another height
+    /// (`scrollFromAnchorLocked`).
+    from_anchor: bool = false,
 
     /// The relative moves after `base`, in order: row moves (`.delta`)
     /// and prompt jumps (`.delta_prompt`, Ghostty 1.4). Neighbors of one
@@ -215,6 +254,7 @@ const PendingScroll = struct {
             },
             else => {
                 self.base = scroll;
+                self.from_anchor = false;
                 self.len = 0;
             },
         }
@@ -1186,14 +1226,68 @@ fn replaceTerminal(
 
         // The place the person reads: a place kept from an earlier
         // restore whose history did not arrive, else the live one.
-        const keep = self.keptViewportLocked() orelse primaryViewport(&self.terminal);
+        const kept = self.keptViewportLocked();
+        const keep = kept orelse primaryViewport(&self.terminal);
+        const total = if (self.arriving) |arriving|
+            arriving.total
+        else
+            self.terminal.screens.get(.primary).?.pages.scrollbar().total;
+        self.notePastRowsLocked(kept, keep != null);
         old = self.swapTerminalLocked(new, decoded.continuation);
+        self.arriving = .{
+            .keep = keep,
+            .total = total,
+            .rows = old.screens.get(.primary).?.pages.rows,
+        };
+        self.anchorFromBottomLocked(self.arriving.?.fromBottom());
         self.viewport_keep = keep;
         self.placeKeptViewportLocked();
     }
 
     // The old terminal is unreachable now; free it off the lock.
     old.deinit(self.alloc);
+}
+
+/// The live terminal is about to be replaced: keep what a row number read
+/// from it needs (`past_rows`). The restored terminal will show `kept` (from
+/// `keptViewportLocked`), else the live viewport, or, not `scrolled`, follow
+/// the active area. Caller must hold `renderer_state.mutex`.
+fn notePastRowsLocked(self: *Termio, kept: ?ViewportKeep, scrolled: bool) void {
+    const pages = &self.terminal.screens.get(.primary).?.pages;
+    const bar = pages.scrollbar();
+    const viewport = if (scrolled) bar.offset else bar.total - bar.len;
+    // Rows from the anchor of the last restore to the live viewport, and to
+    // the next anchor. That is another row only for a kept place whose
+    // history did not arrive.
+    const shown = rowName(pages, viewport) -| self.restored_anchor;
+    const anchor: i64 = anchor: {
+        const arriving = self.arriving orelse break :anchor shown;
+        const place = kept orelse break :anchor shown;
+        break :anchor @as(i64, @intCast(place.row)) - @as(i64, @intCast(arriving.row()));
+    };
+    self.past_rows.replace(.{
+        .dropped = pages.dropped_rows,
+        .total = bar.total,
+        .rows = bar.len,
+        .viewport = viewport,
+    }, anchor, shown -| anchor);
+    self.arriving = null;
+}
+
+/// What names the row with index `index` whatever rows go or come above it
+/// (`restored_anchor`).
+fn rowName(pages: *const terminalpkg.PageList, index: usize) i64 {
+    return @as(i64, @intCast(index)) +|
+        @as(i64, @intCast(pages.dropped_rows)) -|
+        @as(i64, @intCast(pages.prepended_rows));
+}
+
+/// The anchor of the live terminal is `from_bottom` rows above its bottom
+/// (it need not have come in yet). Caller must hold `renderer_state.mutex`.
+fn anchorFromBottomLocked(self: *Termio, from_bottom: usize) void {
+    const pages = &self.terminal.screens.get(.primary).?.pages;
+    self.restored_anchor = rowName(pages, pages.scrollbar().total) -|
+        @as(i64, @intCast(from_bottom));
 }
 
 /// Prepare a terminal restored from the owner's snapshot to replace the
@@ -1232,8 +1326,9 @@ fn swapTerminalLocked(
 ) terminalpkg.Terminal {
     const old = self.terminal;
     self.terminal = new;
-    // The restored history is numbered anew: a row number read from the old
-    // terminal's scrollbar names no row of it (`Scrollbar.dropped`).
+    // The restored history is numbered anew: the count tells a row number
+    // read from the old terminal's scrollbar from one of this terminal
+    // (`past_rows`).
     self.terminal.screens.get(.primary).?.pages.continueDropped(
         &old.screens.get(.primary).?.pages,
     );
@@ -1358,6 +1453,9 @@ pub fn restoreSnapshotLocalHistory(
     // old terminal's viewport (after its reflow below).
     var keep: ?ViewportKeep = null;
     var prior_keep = false;
+    // The row it showed first, kept or following the active area: what a row
+    // number read from it is followed from (`past_rows`).
+    var anchor: ?ViewportKeep = null;
     // The live terminal changed outside the byte stream between the swaps.
     var live_changed = false;
     const live: LiveTerminalState = live: {
@@ -1379,6 +1477,7 @@ pub fn restoreSnapshotLocalHistory(
         const hold = keep != null or primaryViewport(&self.terminal) != null or
             terminalHasKittyImages(&self.terminal);
         self.prepareRestoredTerminalLocked(&new);
+        self.notePastRowsLocked(keep, keep != null or primaryViewport(&self.terminal) != null);
         old = self.swapTerminalLocked(new, decoded.continuation);
         // Frames that would show the READY terminal without the local
         // history and images are held until step 4 or the mismatch result
@@ -1406,9 +1505,14 @@ pub fn restoreSnapshotLocalHistory(
             self.local_restore_scroll = null;
             if (!live_changed) {
                 const was = &old.screens.get(.primary).?.pages;
-                self.viewport_keep = pending.adjust(keep, was.scrollbar().total, was.rows);
+                const start = if (pending.from_anchor) anchor else keep;
+                self.viewport_keep = pending.adjust(start, was.scrollbar().total, was.rows);
                 self.placeKeptViewportLocked();
             }
+            // A row number from the old terminal waits for that history too.
+            const was = &old.screens.get(.primary).?.pages;
+            self.arriving = .{ .keep = anchor, .total = was.scrollbar().total, .rows = was.rows };
+            self.anchorFromBottomLocked(self.arriving.?.fromBottom());
         }
         self.terminal.flags.dirty.clear = true;
         self.terminal_stream.handler.queueRender() catch {};
@@ -1425,6 +1529,12 @@ pub fn restoreSnapshotLocalHistory(
     old.flags.shell_redraws_prompt = owner_redraw;
     old.modes.set(.wraparound, owner_wraparound);
     if (!prior_keep) keep = primaryViewport(&old);
+    const old_primary = &old.screens.get(.primary).?.pages;
+    anchor = keep orelse .{ .row = old_primary.total_rows - old_primary.rows, .from_bottom = old_primary.rows };
+    const top: ?*terminalpkg.Pin = if (keep == null)
+        old_primary.trackPin(old_primary.getTopLeft(.active)) catch null
+    else
+        null;
     old.resize(self.alloc, .{ .cols = cols, .rows = rows, .reflow = true }) catch |err| {
         log.warn("local history resize failed err={}", .{err});
         return .mismatch;
@@ -1433,6 +1543,13 @@ pub fn restoreSnapshotLocalHistory(
     // own resize does.
     if (!prior_keep) keep = primaryViewport(&old);
     const old_pages = &old.screens.get(.primary).?.pages;
+    anchor = keep orelse anchor: {
+        const pin = top orelse break :anchor null;
+        if (pin.garbage) break :anchor null;
+        const point = old_pages.pointFromPin(.screen, pin.*) orelse break :anchor null;
+        const row: usize = point.screen.y;
+        break :anchor .{ .row = row, .from_bottom = old_pages.total_rows - row };
+    };
     if (!terminalpkg.history_digest.matches(
         terminalpkg.history_digest.pagesAtSeam(old_pages, seam),
         old_pages.history_truncated and (cut_before or old_pages.historyAtLimit()),
@@ -1500,7 +1617,23 @@ pub fn restoreSnapshotLocalHistory(
         // then the moves they made while the restore ran.
         const pending = self.local_restore_scroll orelse PendingScroll{};
         self.local_restore_scroll = null;
-        if (keep) |kept| self.terminal.screens.get(.primary).?.scroll(.{ .row = kept.row });
+        const primary = self.terminal.screens.get(.primary).?;
+        if (if (pending.from_anchor) anchor else keep) |start| primary.scroll(.{ .row = start.row });
+        // A row number from the old terminal is followed from the row it
+        // showed first, and one from the READY terminal, which is the newest
+        // rows of this one, from the active area.
+        const bar = primary.pages.scrollbar();
+        const last = bar.total - bar.len;
+        const anchor_row = if (anchor) |a| a.row else last;
+        self.restored_anchor = rowName(&primary.pages, anchor_row);
+        const ready_pages = &ready_terminal.screens.get(.primary).?.pages;
+        const ready_bar = ready_pages.scrollbar();
+        self.past_rows.add(.{
+            .dropped = ready_pages.dropped_rows,
+            .total = ready_bar.total,
+            .rows = ready_bar.len,
+            .viewport = ready_bar.total - ready_bar.len,
+        }, @as(i64, @intCast(last)) - @as(i64, @intCast(anchor_row)));
         pending.apply(&self.terminal);
     }
     ready_terminal.deinit(self.alloc);
@@ -1582,6 +1715,14 @@ fn placeKeptViewportLocked(self: *Termio) void {
 /// The history is complete: the kept row is the viewport's first row.
 /// Caller must hold `renderer_state.mutex`.
 fn finishKeptViewportLocked(self: *Termio) void {
+    if (self.arriving) |arriving| {
+        // Rows from the top now, like the kept place (`ViewportKeep.row`).
+        if (arriving.keep) |keep| self.restored_anchor = rowName(
+            &self.terminal.screens.get(.primary).?.pages,
+            keep.row,
+        );
+        self.arriving = null;
+    }
     const keep = self.keptViewportLocked() orelse return;
     self.viewport_keep = null;
     self.terminal.screens.get(.primary).?.scroll(.{ .row = keep.row });
@@ -2103,21 +2244,91 @@ pub fn scrollViewportLocked(
 }
 
 /// `Surface.scrollToRow`: the viewport goes to the row that had number `row`
-/// when `dropped` rows had been removed from the top. Caller must hold
+/// when `dropped` rows had been removed from the top, also when a snapshot
+/// restore replaced the terminal since (`past_rows`). Caller must hold
 /// `renderer_state.mutex`.
 pub fn scrollToRowLocked(self: *Termio, row: u64, dropped: u64) terminalpkg.Scrollbar {
     const pages = &self.terminal.screens.active.pages;
+    const primary = self.terminal.screens.active_key == .primary;
+    if (primary) {
+        switch (self.past_rows.find(row, dropped)) {
+            .live => {},
+            .bottom => {
+                self.scrollViewportLocked(.bottom);
+                return pages.scrollbar();
+            },
+            .offset => |offset| {
+                self.scrollFromAnchorLocked(offset);
+                return pages.scrollbar();
+            },
+        }
+    }
     const target = pages.rowNow(
         std.math.cast(usize, row) orelse std.math.maxInt(usize),
         dropped,
     );
     // (With no scrollback the first row is the active area's top as well: the
     // viewport follows, it does not stay on the first row.)
-    self.scrollViewportLocked(if (target >= pages.total_rows - pages.rows)
+    const last = pages.total_rows - pages.rows;
+    if (target >= last) {
+        self.scrollViewportLocked(.bottom);
+    } else if (primary and self.local_restore_scroll != null) {
+        // This is the READY terminal of a local history restore: the newest
+        // rows of the one that replaces it, where the same row has another
+        // index but is as far above the active area.
+        self.scrollViewportLocked(.bottom);
+        self.scrollViewportLocked(.{ .delta = -@as(isize, @intCast(last - target)) });
+    } else if (primary and target == 0 and self.arriving != null) {
+        // The oldest row so far. A viewport at the top would go up with every
+        // page of history that comes in above it; this one stays on the row.
+        self.scrollFromAnchorLocked(rowName(pages, 0) -| self.restored_anchor);
+    } else {
+        self.scrollViewportLocked(.{ .row = target });
+    }
+    return pages.scrollbar();
+}
+
+/// The viewport goes to the row `offset` rows below the place the live
+/// terminal was restored at (`PastRows`). Caller must hold
+/// `renderer_state.mutex`.
+fn scrollFromAnchorLocked(self: *Termio, offset: i64) void {
+    const delta: isize = @intCast(offset);
+
+    // Between the swaps of a local history restore: the move is made on the
+    // restored terminal, from the anchor. It goes to one row, so no move
+    // before it counts.
+    if (self.local_restore_scroll) |*pending| {
+        pending.* = .{ .from_anchor = true };
+        self.terminal.scrollViewport(.bottom);
+        self.scrollViewportLocked(.{ .delta = delta });
+        return;
+    }
+
+    // The row may not have come in yet: it is the place that is kept now.
+    if (self.arriving) |arriving| {
+        var move: PendingScroll = .{};
+        move.add(.{ .delta = delta });
+        self.viewport_keep = move.adjust(arriving.keep, arriving.total, arriving.rows);
+        if (self.viewport_keep) |*keep| {
+            // Output since the restore is below that terminal's last row.
+            const pages = &self.terminal.screens.get(.primary).?.pages;
+            const output = rowName(pages, pages.scrollbar().total) -|
+                self.restored_anchor -| @as(i64, @intCast(arriving.fromBottom()));
+            keep.from_bottom += @intCast(@max(output, 0));
+        }
+        self.terminal.scrollViewport(.bottom);
+        self.placeKeptViewportLocked();
+        return;
+    }
+
+    const pages = &self.terminal.screens.get(.primary).?.pages;
+    const bar = pages.scrollbar();
+    const index = self.restored_anchor +| offset -| rowName(pages, 0);
+    const last: i64 = @intCast(bar.total - bar.len);
+    self.scrollViewportLocked(if (index >= last)
         .bottom
     else
-        .{ .row = target });
-    return pages.scrollbar();
+        .{ .row = @intCast(@max(index, 0)) });
 }
 
 /// Applies a wheel scroll the main thread handed over (``Message.scroll_wheel``)
@@ -5349,6 +5560,285 @@ test "manual: a snapshot restore and a reset leave no row number of the terminal
         }
     }.run;
 
+    try testManualTermio(true, body);
+}
+
+/// A row number as a host holds it: from the scrollbar of the last report.
+const TestRowNumber = struct {
+    row: u64,
+    dropped: u64,
+
+    /// The number of the row `up` rows above the viewport's first.
+    fn above(io: *Termio, up: usize) TestRowNumber {
+        const bar = io.terminal.screens.get(.primary).?.pages.scrollbar();
+        return .{ .row = bar.offset - up, .dropped = bar.dropped };
+    }
+
+    fn scroll(self: TestRowNumber, io: *Termio) void {
+        io.renderer_state.mutex.lockUncancelable(global.io());
+        defer io.renderer_state.mutex.unlock(global.io());
+        _ = io.scrollToRowLocked(self.row, self.dropped);
+    }
+};
+
+/// The number a hook between the swaps scrolls to.
+var test_between_swaps_row: TestRowNumber = undefined;
+
+fn testScrollBetweenSwaps(io: *Termio) void {
+    test_between_swaps_row.scroll(io);
+}
+
+test "manual: a scroll by a row number read before a local history restore finds its row" {
+    const body = struct {
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+
+            try testing.expect(io.setGrid(40, 10, 1));
+            var owner: TestOwner = undefined;
+            try owner.init(io, 40, 10, null);
+            defer owner.deinit();
+            var ref: TestReference = undefined;
+            try ref.init(io, &owner);
+            defer ref.deinit();
+            try testFeedLinesAll(io, &owner, &ref, 0, 3000);
+            defer test_between_swaps = null;
+
+            // The person reads the scrollback, or follows the output. The
+            // host scrolls by the number it holds between the two swaps, or
+            // after the restore, before it heard of either.
+            const sizes = [_][2]u16{ .{ 40, 14 }, .{ 40, 9 }, .{ 40, 12 }, .{ 40, 10 } };
+            for ([_]isize{ -500, 0 }) |place| for ([_]bool{ true, false }) |between| {
+                for (sizes) |size| {
+                    io.scrollViewport(.{ .bottom = {} });
+                    ref.t.scrollViewport(.{ .bottom = {} });
+                    io.scrollViewport(.{ .delta = place });
+                    ref.t.scrollViewport(.{ .delta = place });
+                    const held: TestRowNumber = .above(io, 30);
+                    // The reference goes to the row now, and keeps it.
+                    ref.t.scrollViewport(.{ .delta = -30 });
+
+                    const ready, const digest = try owner.resizeAndEncode(size[0], size[1]);
+                    defer alloc.free(ready);
+                    try ref.resize(size[0], size[1]);
+                    test_between_swaps_row = held;
+                    test_between_swaps = if (between) &testScrollBetweenSwaps else null;
+                    try testing.expectEqual(
+                        LocalHistoryResult.restored,
+                        try io.restoreSnapshotLocalHistory(ready, digest),
+                    );
+                    if (!between) held.scroll(io);
+                    try testExpectSamePrimary(io, &owner);
+                    try testExpectSameViewport(io, &ref.t);
+
+                    // The restored terminal's own numbers hold as they are.
+                    TestRowNumber.above(io, 11).scroll(io);
+                    ref.t.scrollViewport(.{ .delta = -11 });
+                    try testExpectSameViewport(io, &ref.t);
+                }
+            };
+
+            // Another column count wraps the rows anew: the number is
+            // followed from the row on screen, which the restore keeps.
+            const top: TestRowNumber = .above(io, 0);
+            const ready, const digest = try owner.resizeAndEncode(25, 10);
+            defer alloc.free(ready);
+            try ref.resize(25, 10);
+            test_between_swaps = null;
+            try testing.expectEqual(
+                LocalHistoryResult.restored,
+                try io.restoreSnapshotLocalHistory(ready, digest),
+            );
+            top.scroll(io);
+            try testExpectSameViewport(io, &ref.t);
+        }
+    }.run;
+    try testManualTermio(true, body);
+}
+
+test "manual: a scroll by a row number read from the READY terminal of a local history restore finds its row" {
+    const body = struct {
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+
+            try testing.expect(io.setGrid(40, 10, 1));
+            var owner: TestOwner = undefined;
+            try owner.init(io, 40, 10, null);
+            defer owner.deinit();
+            var ref: TestReference = undefined;
+            try ref.init(io, &owner);
+            defer ref.deinit();
+            try testFeedLinesAll(io, &owner, &ref, 0, 3000);
+            defer test_between_swaps = null;
+
+            for ([_]bool{ true, false }) |between| {
+                io.scrollViewport(.{ .bottom = {} });
+                ref.t.scrollViewport(.{ .bottom = {} });
+                const ready, const digest = try owner.resizeAndEncode(40, if (between) 12 else 10);
+                defer alloc.free(ready);
+                try ref.resize(40, if (between) 12 else 10);
+
+                // The READY terminal draws and reports while the history
+                // reflows; it holds the newest rows only.
+                test_between_swaps = if (between) &struct {
+                    fn hook(t: *Termio) void {
+                        TestRowNumber.above(t, 3).scroll(t);
+                    }
+                }.hook else &struct {
+                    fn hook(t: *Termio) void {
+                        test_between_swaps_row = .above(t, 3);
+                    }
+                }.hook;
+                try testing.expectEqual(
+                    LocalHistoryResult.restored,
+                    try io.restoreSnapshotLocalHistory(ready, digest),
+                );
+                if (!between) test_between_swaps_row.scroll(io);
+                ref.t.scrollViewport(.{ .delta = -3 });
+                try testExpectSameViewport(io, &ref.t);
+            }
+        }
+    }.run;
+    try testManualTermio(true, body);
+}
+
+test "manual: a scroll by a row number read before a READY keeps its row while the history arrives" {
+    const body = struct {
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+
+            try testing.expect(io.setGrid(40, 10, 1));
+            var owner: TestOwner = undefined;
+            try owner.init(io, 40, 10, null);
+            defer owner.deinit();
+            var ref: TestReference = undefined;
+            try ref.init(io, &owner);
+            defer ref.deinit();
+            try testFeedLinesAll(io, &owner, &ref, 0, 3000);
+            var line: usize = 3000;
+
+            // When the host scrolls: before any history, in the middle of it,
+            // or once it is in.
+            for ([_]isize{ -500, 0 }) |place| for (0..3) |when| {
+                io.scrollViewport(.{ .bottom = {} });
+                ref.t.scrollViewport(.{ .bottom = {} });
+                io.scrollViewport(.{ .delta = place });
+                ref.t.scrollViewport(.{ .delta = place });
+                const held: TestRowNumber = .above(io, 30);
+                ref.t.scrollViewport(.{ .delta = -30 });
+
+                const ready = try owner.encodeReady(.ground);
+                defer alloc.free(ready);
+                const history = try owner.encodeHistory();
+                defer alloc.free(history);
+                try io.restoreSnapshot(ready, .ready);
+                if (when == 0) held.scroll(io);
+                var rest = history;
+                while (rest.len > 0) {
+                    const n = @min(rest.len, 4093);
+                    try io.restoreSnapshot(rest[0..n], .history);
+                    if (when == 1 and rest.len == history.len) held.scroll(io);
+                    rest = rest[n..];
+                    try testFeedLinesAll(io, &owner, &ref, line, 2);
+                    line += 2;
+                }
+                try testing.expect(io.snapshot_restore == null);
+                try testing.expect(io.arriving == null);
+                if (when == 2) held.scroll(io);
+                try testExpectSamePrimary(io, &owner);
+                try testExpectSameViewport(io, &ref.t);
+            };
+        }
+    }.run;
+    try testManualTermio(true, body);
+}
+
+test "manual: a scroll by a row number to the first row of a READY stays there while the history arrives" {
+    const body = struct {
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+
+            try testing.expect(io.setGrid(40, 10, 1));
+            var owner: TestOwner = undefined;
+            try owner.init(io, 40, 10, null);
+            defer owner.deinit();
+            try testFeedLines(io, &owner, 0, 3000);
+
+            const ready = try owner.encodeReady(.ground);
+            defer alloc.free(ready);
+            const history = try owner.encodeHistory();
+            defer alloc.free(history);
+            try io.restoreSnapshot(ready, .ready);
+            const bar = io.terminal.screens.get(.primary).?.pages.scrollbar();
+            try testing.expect(bar.total > bar.len);
+            (TestRowNumber{ .row = 0, .dropped = bar.dropped }).scroll(io);
+            const first = try testViewportText(&io.terminal);
+            defer alloc.free(first);
+
+            try io.restoreSnapshot(history, .history);
+            const after = try testViewportText(&io.terminal);
+            defer alloc.free(after);
+            try testing.expectEqualStrings(first, after);
+            try testing.expect(io.terminal.screens.get(.primary).?.pages.scrollbar().offset > 0);
+        }
+    }.run;
+    try testManualTermio(true, body);
+}
+
+test "manual: a scroll by a row number read before a local history mismatch waits for the next READY" {
+    const body = struct {
+        fn run(io: *Termio, _: *TestSink, _: bool) !void {
+            const testing = std.testing;
+            const alloc = testing.allocator;
+
+            try testing.expect(io.setGrid(40, 10, 1));
+            var owner: TestOwner = undefined;
+            try owner.init(io, 40, 10, null);
+            defer owner.deinit();
+            var ref: TestReference = undefined;
+            try ref.init(io, &owner);
+            defer ref.deinit();
+            try testFeedLinesAll(io, &owner, &ref, 0, 3000);
+
+            // When the host scrolls: after the mismatch, after the next
+            // READY, or once the history is in.
+            for (0..3) |when| {
+                io.scrollViewport(.{ .bottom = {} });
+                ref.t.scrollViewport(.{ .bottom = {} });
+                io.scrollViewport(.{ .delta = -500 });
+                ref.t.scrollViewport(.{ .delta = -500 });
+                const held: TestRowNumber = .above(io, 30);
+                ref.t.scrollViewport(.{ .delta = -30 });
+
+                owner.stream.nextSlice("a frame the viewer never got\r\n");
+                ref.stream.nextSlice("a frame the viewer never got\r\n");
+                const rows: u16 = if (when % 2 == 0) 12 else 10;
+                const ready, const digest = try owner.resizeAndEncode(40, rows);
+                defer alloc.free(ready);
+                try ref.resize(40, rows);
+                try testing.expectEqual(
+                    LocalHistoryResult.mismatch,
+                    try io.restoreSnapshotLocalHistory(ready, digest),
+                );
+                if (when == 0) held.scroll(io);
+
+                const full = try owner.encodeReady(.ground);
+                defer alloc.free(full);
+                const history = try owner.encodeHistory();
+                defer alloc.free(history);
+                try io.restoreSnapshot(full, .ready);
+                if (when == 1) held.scroll(io);
+                try io.restoreSnapshot(history, .history);
+                if (when == 2) held.scroll(io);
+
+                try testExpectSamePrimary(io, &owner);
+                try testExpectSameViewport(io, &ref.t);
+            }
+        }
+    }.run;
     try testManualTermio(true, body);
 }
 
