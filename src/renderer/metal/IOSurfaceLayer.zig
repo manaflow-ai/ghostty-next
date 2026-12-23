@@ -42,6 +42,9 @@ pub fn init() !IOSurfaceLayer {
     layer.setInstanceVariable("main_pending", .{ .value = null });
     layer.setInstanceVariable("present_cb", .{ .value = null });
     layer.setInstanceVariable("present_ctx", .{ .value = null });
+    layer.setInstanceVariable("shown", .{ .value = null });
+    layer.setInstanceVariable("shown_before", .{ .value = null });
+    layer.setInstanceVariable("handed", .{ .value = null });
 
     return .{ .layer = layer };
 }
@@ -106,6 +109,60 @@ fn getPacked(layer: objc.Object, comptime name: [:0]const u8) usize {
 }
 
 extern "c" fn mach_absolute_time() u64;
+
+/// The atomic word behind the ivar `name`: the address of a surface, never
+/// read through and never retained. The ivar goes with the layer, so a
+/// main-queue block that outlives the renderer still writes it safely.
+fn shownRecord(layer: objc.Object, name: [:0]const u8) *std.atomic.Value(usize) {
+    const ivar = objc.c.class_getInstanceVariable(objc.c.object_getClass(layer.value), name);
+    const offset: usize = @intCast(objc.c.ivar_getOffset(ivar));
+    return @ptrFromInt(@intFromPtr(layer.value) + offset);
+}
+
+/// Makes `surface` the layer's contents and records it, with the one it
+/// replaces, for `showing`. Every change of the contents goes through here.
+/// Call under the Core Animation lock.
+fn setContents(layer: objc.Object, surface: ?*IOSurface) void {
+    const shown = shownRecord(layer, "shown");
+    const next = @intFromPtr(surface);
+    const was = shown.load(.monotonic);
+    if (was != next) {
+        // First the replaced one: `showing` reads them the other way round,
+        // so it always finds a surface that is still on its way out.
+        shownRecord(layer, "shown_before").store(was, .monotonic);
+        shown.store(next, .release);
+    }
+    // After `shown`, for the same reason: `handedOver` is read before
+    // `showing`. A newer frame that was handed over meanwhile stays.
+    if (next != 0) _ = shownRecord(layer, "handed").cmpxchgStrong(next, 0, .release, .monotonic);
+    layer.setProperty("contents", @as(?*anyopaque, @ptrCast(surface)));
+}
+
+/// Whether `surface` is the layer's contents now, was until the last change
+/// (the screen can show it until that change is committed and drawn), or
+/// neither. Any thread that keeps the layer alive; takes no lock, because
+/// the main thread can hold the Core Animation lock while it waits for the
+/// renderer's draw lock.
+pub fn showing(self: *const IOSurfaceLayer, surface: *const IOSurface) enum { now, before, no } {
+    const address = @intFromPtr(surface);
+    if (shownRecord(self.layer, "shown").load(.acquire) == address) return .now;
+    if (shownRecord(self.layer, "shown_before").load(.monotonic) == address) return .before;
+    return .no;
+}
+
+/// Records `surface` as the newest frame that is handed over: whoever shows
+/// it (`setContents`) clears the record. Call before the surface is marked in
+/// use (`IOSurface.retainInUse`): a dropped frame loses that mark, not this.
+pub fn handOver(self: *const IOSurfaceLayer, surface: *const IOSurface) void {
+    shownRecord(self.layer, "handed").store(@intFromPtr(surface), .release);
+}
+
+/// Whether `surface` is the newest frame handed over (`handOver`) and not
+/// shown since. Read it before `showing`, which then has the frame if it was
+/// shown between the two. Any thread that keeps the layer alive; no lock.
+pub fn handedOver(self: *const IOSurfaceLayer, surface: *const IOSurface) bool {
+    return shownRecord(self.layer, "handed").load(.acquire) == @intFromPtr(surface);
+}
 
 /// One frame that became the layer's contents, for the embedder's present callback (`setPresentCallback`). Read
 /// under the Core Animation lock just before the contents change (`presentReportLocked`), called after the lock is
@@ -219,7 +276,7 @@ pub fn setSurfacePresented(self: *IOSurfaceLayer, surface: *IOSurface, seq: u64)
     setPresentSeq(self.layer, seq);
     setMainPending(self.layer, true);
     var report = presentReportLocked(self.layer, surface, seq);
-    self.layer.setProperty("contents", surface);
+    setContents(self.layer, surface);
     CATransaction.msgSend(void, objc.sel("unlock"), .{});
     if (report) |*r| r.call();
     return true;
@@ -258,9 +315,11 @@ fn setMainPending(layer: objc.Object, pending: bool) void {
 pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface, seq: u64) !void {
     // We retain the surface to make sure it's not GC'd
     // before we can set it as the contents of the layer.
+    // It stays marked in use until then, so the renderer
+    // draws no other frame into it (`Metal.targetUse`).
     //
     // We release in the callback after setting the contents.
-    surface.retain();
+    surface.retainInUse();
     // NOTE: Since `self.layer` is passed as an `objc.c.id`, it's
     //       automatically retained when the block is copied, so we
     //       don't need to retain it ourselves like with the surface.
@@ -291,6 +350,14 @@ pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface, seq: u64) !
 ///
 /// Does not ensure this happens on the main thread.
 pub inline fn setSurfaceSync(self: *IOSurfaceLayer, surface: *IOSurface) void {
+    self.setSurfaceDrawn(surface, 0);
+}
+
+/// `setSurfaceSync` for the frame of present sequence `seq` that the main
+/// thread just drew (0: no number). A frame that completed before it and
+/// still waits for its main-queue block is older, and may have been drawn
+/// over by this one: its block shows nothing (`showLocked`).
+pub fn setSurfaceDrawn(self: *IOSurfaceLayer, surface: *IOSurface, seq: u64) void {
     // Main thread (a display pass, ghostty_surface_draw): with the embedder
     // presenting host sizes, a new size goes with main's commit, so frames go
     // through main until the embedder reports it. The present callback's
@@ -299,8 +366,9 @@ pub inline fn setSurfaceSync(self: *IOSurfaceLayer, surface: *IOSurface) void {
     const CATransaction = objc.getClass("CATransaction").?;
     CATransaction.msgSend(void, objc.sel("lock"), .{});
     if (embedderPresents(self.layer) and changesShownSize(self.layer, surface)) setMainPending(self.layer, true);
+    if (seq > presentSeq(self.layer)) setPresentSeq(self.layer, seq);
     var report = presentReportLocked(self.layer, surface, 0);
-    self.layer.setProperty("contents", surface);
+    setContents(self.layer, surface);
     CATransaction.msgSend(void, objc.sel("unlock"), .{});
     if (report) |*r| r.call();
 }
@@ -350,7 +418,7 @@ pub fn setSurfaceOffMain(self: *IOSurfaceLayer, surface: *IOSurface, seq: u64) b
     CATransaction.msgSend(void, objc.sel("begin"), .{});
     setPresentSeq(self.layer, seq);
     var report = presentReportLocked(self.layer, surface, seq);
-    self.layer.setProperty("contents", surface);
+    setContents(self.layer, surface);
     CATransaction.msgSend(void, objc.sel("unlock"), .{});
     CATransaction.msgSend(void, objc.sel("commit"), .{});
     // After the commit: the frame is on its way to the screen.
@@ -439,7 +507,7 @@ fn detachFromHostCallback(
 
     layer.setInstanceVariable("display_cb", .{ .value = null });
     layer.setInstanceVariable("display_ctx", .{ .value = null });
-    layer.setProperty("contents", @as(?*anyopaque, null));
+    setContents(layer, null);
     layer.msgSend(void, objc.sel("removeFromSuperlayer"), .{});
 }
 
@@ -450,7 +518,7 @@ fn setSurfaceCallback(
     const surface: *IOSurface = block.surface;
 
     // See explanation of why we retain and release in `setSurface`.
-    defer surface.release();
+    defer surface.releaseInUse();
 
     // We check to see if the surface is the appropriate size for
     // the layer, if it's not then we discard it. This is because
@@ -498,7 +566,7 @@ fn showLocked(layer: objc.Object, surface: *IOSurface, seq: u64) ?PresentReport 
     if (seq != 0) setPresentSeq(layer, seq);
     if (embedderPresents(layer) and changesShownSize(layer, surface)) setMainPending(layer, true);
     const report = presentReportLocked(layer, surface, seq);
-    layer.setProperty("contents", surface);
+    setContents(layer, surface);
     return report;
 }
 
@@ -537,6 +605,9 @@ fn getSubclass() error{ObjCFailed}!objc.Class {
     if (!subclass.addIvar("main_pending")) return error.ObjCFailed;
     if (!subclass.addIvar("present_cb")) return error.ObjCFailed;
     if (!subclass.addIvar("present_ctx")) return error.ObjCFailed;
+    if (!subclass.addIvar("shown")) return error.ObjCFailed;
+    if (!subclass.addIvar("shown_before")) return error.ObjCFailed;
+    if (!subclass.addIvar("handed")) return error.ObjCFailed;
 
     subclass.replaceMethod("display", struct {
         fn display(target: objc.c.id, sel: objc.c.SEL) callconv(.c) void {

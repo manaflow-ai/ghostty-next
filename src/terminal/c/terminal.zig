@@ -2167,7 +2167,23 @@ pub const KittyGraphics = kitty_gfx_c.KittyGraphics;
 pub const TerminalScreen = ScreenSet.Key;
 
 /// C: GhosttyTerminalScrollbar
-pub const TerminalScrollbar = PageList.Scrollbar.C;
+///
+/// Not a sized struct, so it can never grow: a caller built with any header
+/// passes this size. It has no part in what `PageList.Scrollbar.C` (the
+/// embedded app's ghostty_action_scrollbar_s) gains.
+pub const TerminalScrollbar = extern struct {
+    total: u64,
+    offset: u64,
+    len: u64,
+
+    fn init(bar: PageList.Scrollbar) TerminalScrollbar {
+        return .{
+            .total = @intCast(bar.total),
+            .offset = @intCast(bar.offset),
+            .len = @intCast(bar.len),
+        };
+    }
+};
 
 /// C: GhosttyTerminalMemoryUsage
 ///
@@ -2393,7 +2409,7 @@ fn getTyped(
         .active_screen => out.* = t.screens.active_key,
         .cursor_visible => out.* = t.modes.get(.cursor_visible),
         .kitty_keyboard_flags => out.* = @as(u8, t.screens.active.kitty_keyboard.current().int()),
-        .scrollbar => out.* = t.screens.active.pages.scrollbar().cval(),
+        .scrollbar => out.* = .init(t.screens.active.pages.scrollbar()),
         .cursor_sgr_style => out.* = .fromStyle(t.screens.active.cursor.style),
         .mouse_tracking => out.* = t.modes.get(.mouse_event_x10) or
             t.modes.get(.mouse_event_normal) or

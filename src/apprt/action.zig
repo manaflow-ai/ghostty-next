@@ -480,9 +480,10 @@ pub const Action = union(Key) {
         // For ABI compatibility, we expect that this is our union size.
         // At the time of writing, we don't promise ABI compatibility
         // so we can change this but I want to be aware of it.
+        // The largest value is the scrollbar report: four 64-bit fields.
         assert(@sizeOf(CValue) == switch (@sizeOf(usize)) {
-            4 => 24,
-            8 => 24,
+            4 => 32,
+            8 => 32,
             else => unreachable,
         });
     }

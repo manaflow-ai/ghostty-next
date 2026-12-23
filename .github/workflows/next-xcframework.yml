@@ -103,6 +103,7 @@ jobs:
             -Dtest-filter="kittygfx display clamps cell offsets" \
             -Dtest-filter="report associated text produced by consumed alt" \
             -Dtest-filter="ghostty.h surface grid" \
+            -Dtest-filter="ghostty.h scrollbar" \
             -Dtest-filter="ghostty.h SurfaceSnapshotPhase" \
             -Dtest-filter="renderer mailbox: " \
             -Dtest-filter="renderCellMap link filter" \
@@ -127,6 +128,13 @@ jobs:
             -Dtest-filter="OSC 7501" \
             -Dtest-filter="reflow preview: " \
             -Dtest-filter="cell bg alpha: " \
+            -Dtest-filter="past rows: " \
+            -Dtest-filter="put off: " \
+            -Dtest-filter="swap slots: " \
+            -Dtest-filter="swap chain: " \
+            -Dtest-filter="host present: " \
+            -Dtest-filter="present callback: " \
+            -Dtest-filter="renderer thread: " \
             -Dtest-filter="Terminal: overwriting a wrapped wide char" \
             -Dtest-filter="Terminal: print wide char" \
             --summary all
@@ -142,6 +150,11 @@ jobs:
             -Dtest-filter="PROMPT_REDRAW round trip" \
             -Dtest-filter="set shell redraws prompt" \
             -Dtest-filter="PageList resize reflow" \
+            -Dtest-filter="C header" \
+            -Dtest-filter="PageList dropped rows" \
+            -Dtest-filter="PageList scroll" \
+            -Dtest-filter="PageList grow prune" \
+            -Dtest-filter="PageList erase" \
             -Dtest-filter="Screen: resize" \
             -Dtest-filter="Terminal vt restores cursor" \
             -Dtest-filter="Terminal vt clamps an outside origin cursor" \

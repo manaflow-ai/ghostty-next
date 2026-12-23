@@ -2360,6 +2360,9 @@ pub const CAPI = struct {
         renderer_compression_timer_fires: u64,
         io_wakeups: u64,
         io_timer_fires: u64,
+        renderer_buffer_waits: u64,
+        renderer_frames_put_off: u64,
+        renderer_overdue_draws: u64,
     };
 
     /// The renderer's frame counters. See ghostty.h.
@@ -2389,6 +2392,9 @@ pub const CAPI = struct {
             .renderer_compression_timer_fires = c.compression_timer_fires.load(.monotonic),
             .io_wakeups = surface.core_surface.io_thread.counters.wakeups.load(.monotonic),
             .io_timer_fires = surface.core_surface.io_thread.counters.timer_fires.load(.monotonic),
+            .renderer_buffer_waits = c.buffer_waits.load(.monotonic),
+            .renderer_frames_put_off = c.frames_put_off.load(.monotonic),
+            .renderer_overdue_draws = c.overdue_draws.load(.monotonic),
         };
     }
 
@@ -2964,6 +2970,16 @@ pub const CAPI = struct {
             log.err("error performing binding action action={f} err={}", .{ action, err });
             return false;
         };
+    }
+
+    /// Move the viewport to a row by the number it had when `dropped` rows
+    /// had been removed from the top. See ghostty.h.
+    export fn ghostty_surface_scroll_to_row(
+        surface: *Surface,
+        row: u64,
+        dropped: u64,
+    ) terminal.Scrollbar.C {
+        return surface.core_surface.scrollToRow(row, dropped).cval();
     }
 
     /// Complete a clipboard read request started via the read callback
